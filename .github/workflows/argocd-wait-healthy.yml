@@ -1,0 +1,226 @@
+# =============================================================================
+# REUSABLE WORKFLOW: Wait for ArgoCD App Healthy
+# =============================================================================
+# Location: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/argocd-wait-healthy.yml
+#
+# Called after gitops-update-batch completes. Polls the ArgoCD API until the
+# application reports Synced + Healthy, then exits green.
+#
+# Fails fast if the app enters a Degraded state — no point waiting out the
+# timeout when ArgoCD has already decided something is broken.
+#
+# Example usage in your app pipeline:
+#
+#   argocd-healthy:
+#     needs: gitops-update
+#     uses: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/argocd-wait-healthy.yml@main
+#     with:
+#       argocd_server: https://argocd.your-cluster.internal
+#       cluster:       platform-staging-eks
+#     secrets:
+#       argocd_token: ${{ secrets.ARGOCD_TOKEN }}
+# =============================================================================
+
+name: ArgoCD Wait Healthy (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+
+      # -----------------------------------------------------------------------
+      # REQUIRED inputs
+      # -----------------------------------------------------------------------
+
+      argocd_server:
+        description: >
+          Base URL of the ArgoCD API server (no trailing slash).
+          e.g. "https://argocd.staging.your-domain.com"
+        required: true
+        type: string
+
+      cluster:
+        description: >
+          Cluster name — used only for log labels and the default app_name
+          derivation. Must match the cluster value passed to gitops-update-batch.
+        required: true
+        type: string
+
+      # -----------------------------------------------------------------------
+      # OPTIONAL inputs
+      # -----------------------------------------------------------------------
+
+      app_name:
+        description: >
+          ArgoCD application name to poll.
+          Defaults to the calling repository name (the part after the slash),
+          which matches the convention used in gitops-update-batch.
+          Override if your ArgoCD app has a different name.
+        required: false
+        type: string
+        default: ''
+
+      timeout_minutes:
+        description: >
+          How many minutes to wait before declaring the deploy a failure.
+          Default is 10 minutes — enough for most Helm rollouts.
+        required: false
+        type: number
+        default: 10
+
+      poll_interval_seconds:
+        description: >
+          How often to query the ArgoCD API (seconds).
+          Default is 15 s — frequent enough to catch fast rollouts without
+          hammering the ArgoCD server.
+        required: false
+        type: number
+        default: 15
+
+      runner:
+        description: GitHub Actions runner label.
+        required: false
+        type: string
+        default: 'ubuntu-latest'
+
+    secrets:
+      argocd_token:
+        description: >
+          ArgoCD API token with read access to the target application.
+          Generate via:  Settings → Accounts → Generate Token
+          Store as an org-level secret named ARGOCD_TOKEN.
+        required: true
+
+    outputs:
+      sync_status:
+        description: Final ArgoCD sync status (Synced / OutOfSync / Unknown)
+        value: ${{ jobs.wait-healthy.outputs.sync_status }}
+      health_status:
+        description: Final ArgoCD health status (Healthy / Progressing / Degraded / …)
+        value: ${{ jobs.wait-healthy.outputs.health_status }}
+
+# =============================================================================
+# JOBS
+# =============================================================================
+jobs:
+  wait-healthy:
+    name: "ArgoCD [${{ inputs.cluster }}] waiting for Healthy"
+    runs-on: ${{ inputs.runner }}
+
+    outputs:
+      sync_status:   ${{ steps.poll.outputs.sync_status }}
+      health_status: ${{ steps.poll.outputs.health_status }}
+
+    steps:
+
+      # -----------------------------------------------------------------------
+      # 1. Resolve the ArgoCD app name.
+      #    Default: calling repo name  e.g. "your-service-name"
+      #    Override: inputs.app_name
+      # -----------------------------------------------------------------------
+      - name: Resolve app name
+        id: app
+        run: |
+          if [ -n "${{ inputs.app_name }}" ]; then
+            APP_NAME="${{ inputs.app_name }}"
+          else
+            APP_NAME="${GITHUB_REPOSITORY##*/}"
+          fi
+          echo "app_name=$APP_NAME" >> "$GITHUB_OUTPUT"
+          echo "ArgoCD app: $APP_NAME"
+          echo "ArgoCD server: ${{ inputs.argocd_server }}"
+
+      # -----------------------------------------------------------------------
+      # 2. Poll until Synced + Healthy, Degraded (fast fail), or timeout.
+      # -----------------------------------------------------------------------
+      - name: Poll ArgoCD until Healthy
+        id: poll
+        env:
+          ARGOCD_TOKEN: ${{ secrets.argocd_token }}
+        run: |
+          APP_NAME="${{ steps.app.outputs.app_name }}"
+          SERVER="${{ inputs.argocd_server }}"
+          TIMEOUT_S=$(( ${{ inputs.timeout_minutes }} * 60 ))
+          INTERVAL=${{ inputs.poll_interval_seconds }}
+          DEADLINE=$(( $(date +%s) + TIMEOUT_S ))
+
+          echo "Polling every ${INTERVAL}s for up to ${{ inputs.timeout_minutes }} min"
+          echo "Target: ${SERVER}/api/v1/applications/${APP_NAME}"
+          echo ""
+
+          SYNC_STATUS="Unknown"
+          HEALTH_STATUS="Unknown"
+          ATTEMPT=0
+
+          while true; do
+            ATTEMPT=$(( ATTEMPT + 1 ))
+            NOW=$(date +%s)
+            REMAINING=$(( DEADLINE - NOW ))
+
+            if [ "$REMAINING" -le 0 ]; then
+              echo "──────────────────────────────────────────────"
+              echo "::error::Timed out after ${{ inputs.timeout_minutes }} min."
+              echo "::error::Last status — Sync: ${SYNC_STATUS}  Health: ${HEALTH_STATUS}"
+              echo "sync_status=${SYNC_STATUS}"   >> "$GITHUB_OUTPUT"
+              echo "health_status=${HEALTH_STATUS}" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+
+            # Query ArgoCD API
+            HTTP_RESPONSE=$(curl -s -w "\n%{http_code}" \
+              -H "Authorization: Bearer ${ARGOCD_TOKEN}" \
+              --connect-timeout 10 --max-time 20 \
+              "${SERVER}/api/v1/applications/${APP_NAME}" 2>&1)
+
+            HTTP_BODY=$(echo "$HTTP_RESPONSE" | head -n -1)
+            HTTP_CODE=$(echo "$HTTP_RESPONSE" | tail -n 1)
+
+            if [ "$HTTP_CODE" != "200" ]; then
+              echo "[attempt ${ATTEMPT}] ArgoCD API returned HTTP ${HTTP_CODE} — retrying in ${INTERVAL}s"
+              sleep "$INTERVAL"
+              continue
+            fi
+
+            SYNC_STATUS=$(echo   "$HTTP_BODY" | jq -r '.status.sync.status   // "Unknown"')
+            HEALTH_STATUS=$(echo "$HTTP_BODY" | jq -r '.status.health.status // "Unknown"')
+            MESSAGE=$(echo       "$HTTP_BODY" | jq -r '.status.conditions[0].message // ""')
+            REVISION=$(echo      "$HTTP_BODY" | jq -r '.status.sync.revision // ""' | cut -c1-7)
+
+            # Timestamp + status line
+            TS=$(date -u '+%H:%M:%S')
+            printf "[%s] attempt %-3s  sync=%-12s  health=%-12s  rev=%-7s  remaining=%ds\n" \
+              "$TS" "$ATTEMPT" "$SYNC_STATUS" "$HEALTH_STATUS" "$REVISION" "$REMAINING"
+
+            # Print any ArgoCD condition message (shows degradation reason)
+            if [ -n "$MESSAGE" ]; then
+              echo "         ↳ $MESSAGE"
+            fi
+
+            # ── Success ──────────────────────────────────────────────────────
+            if [ "$SYNC_STATUS" = "Synced" ] && [ "$HEALTH_STATUS" = "Healthy" ]; then
+              echo ""
+              echo "──────────────────────────────────────────────"
+              echo "✅  App is Synced + Healthy  (revision: ${REVISION})"
+              echo "──────────────────────────────────────────────"
+              echo "sync_status=${SYNC_STATUS}"     >> "$GITHUB_OUTPUT"
+              echo "health_status=${HEALTH_STATUS}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            # ── Fast-fail on Degraded ─────────────────────────────────────
+            if [ "$HEALTH_STATUS" = "Degraded" ]; then
+              echo ""
+              echo "──────────────────────────────────────────────"
+              echo "::error::App health is Degraded — failing immediately."
+              if [ -n "$MESSAGE" ]; then
+                echo "::error::ArgoCD condition: ${MESSAGE}"
+              fi
+              echo "::error::Check the ArgoCD UI for pod events and logs:"
+              echo "::error::  ${SERVER}/applications/${APP_NAME}"
+              echo "──────────────────────────────────────────────"
+              echo "sync_status=${SYNC_STATUS}"     >> "$GITHUB_OUTPUT"
+              echo "health_status=${HEALTH_STATUS}" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+
+            sleep "$INTERVAL"
+          done

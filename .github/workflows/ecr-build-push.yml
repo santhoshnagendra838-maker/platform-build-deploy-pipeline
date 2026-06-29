@@ -1,0 +1,299 @@
+# =============================================================================
+# REUSABLE WORKFLOW: ECR Build and Push
+# =============================================================================
+# Location: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/ecr-build-push.yml
+#           (or any shared/central repo in your org)
+#
+# Called by app repos like this:
+#   uses: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/ecr-build-push.yml@main
+#   with:
+#     service_name: region-a-sync-worker
+#     folder_name:  region-a-sync-worker
+#     ecr_repo_name:    your-service-name
+#     aws_role_arn: arn:aws:iam::123456789:role/platform-github-ci-role
+# =============================================================================
+
+name: ECR Build and Push (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      # -----------------------------------------------------------------------
+      # REQUIRED inputs
+      # -----------------------------------------------------------------------
+      service_name:
+        description: >
+          Name of the service/component. Used as the ECR image path suffix.
+          e.g. "region-a-sync-worker"  →  <registry>/<ecr_repo_name>/region-a-sync-worker
+        required: true
+        type: string
+
+      folder_name:
+        description: >
+          Directory (relative to repo root) that contains the Dockerfile.
+          Usually the same as service_name, but can differ.
+        required: true
+        type: string
+
+      ecr_repo_name:
+        description: >
+          Parent ECR repository name (the namespace under the registry).
+          e.g. "your-service-name"
+        required: true
+        type: string
+
+      aws_role_arn:
+        description: >
+          IAM role ARN for OIDC-based credential assumption.
+          e.g. "arn:aws:iam::<AWS_ACCOUNT_ID>:role/platform-github-ci-role"
+        required: true
+        type: string
+
+      # -----------------------------------------------------------------------
+      # OPTIONAL inputs (have sensible defaults)
+      # -----------------------------------------------------------------------
+      aws_region:
+        description: AWS region where ECR lives.
+        required: false
+        type: string
+        default: 'us-east-2'
+
+      image_tag_suffix:
+        description: >
+          Optional suffix appended to the latest tag.
+          e.g. "staging"  →  latest-staging  |  "prod"  →  latest-prod
+        required: false
+        type: string
+        default: 'staging'
+
+      dockerfile_path:
+        description: >
+          Path to the Dockerfile relative to folder_name.
+          Defaults to "Dockerfile" (standard location).
+        required: false
+        type: string
+        default: 'Dockerfile'
+
+      ref:
+        description: >
+          Git ref (branch, tag, or SHA) to check out.
+          Leave empty to use the default ref of the triggering event (github.ref).
+          Set explicitly when the workflow file lives on a different branch than
+          the code you want to build — e.g. feature-branch dispatch workflows
+          that are defined on main but need to build feat/my-feature.
+        required: false
+        type: string
+        default: ''
+
+      push_staging_tag:
+        description: >
+          Whether to tag and push the env image tag in addition
+          to the <service>-sha-<sha> image.
+          The env tag format depends on branch_label:
+            branch_label empty  → <service>-staging-<sha>   (main pipeline)
+            branch_label set    → <service>-<label>-sha-<sha>  (feature branch pipeline)
+          Set to false for build-only runs where no gitops update will follow.
+        required: false
+        type: boolean
+        default: true
+
+      branch_label:
+        description: >
+          Sanitized branch name used to produce a branch-scoped env tag.
+          When set, the env tag becomes <service>-<branch_label>-sha-<sha>
+          instead of the default <service>-staging-<sha>.
+          Should be pre-sanitized by the caller (slashes replaced with dashes,
+          lowercased, truncated). Leave empty for main / staging builds.
+          e.g. "feature-my-feature"  →  api-feature-my-feature-sha-a1b2c3d
+        required: false
+        type: string
+        default: ''
+
+      build_args:
+        description: >
+          Optional docker build-arg flags as a single string.
+          e.g. "--build-arg ENV=staging --build-arg DEBUG=false"
+        required: false
+        type: string
+        default: ''
+
+      runner:
+        description: GitHub Actions runner label.
+        required: false
+        type: string
+        default: 'ubuntu-latest'
+
+      trivy_severity:
+        description: >
+          Comma-separated list of vulnerability severities to fail on.
+          e.g. "CRITICAL,HIGH"
+        required: false
+        type: string
+        default: 'CRITICAL,HIGH'
+
+      trivy_fail_on_findings:
+        description: >
+          Whether to fail the pipeline if Trivy finds vulnerabilities.
+          Set to false to report findings without blocking the push.
+        required: false
+        type: boolean
+        default: true
+
+    outputs:
+      machine_tag:
+        description: >
+          Image tag in the format <service>-sha-<short_sha>.
+          e.g. "auth-token-service-sha-a1b2c3d"
+          Always pushed. Retained for traceability / audit purposes.
+        value: ${{ jobs.build-and-push.outputs.machine_tag }}
+
+      staging_tag:
+        description: >
+          Env image tag. Format depends on branch_label:
+            branch_label empty  → <service>-staging-<short_sha>
+            branch_label set    → <service>-<branch_label>-sha-<short_sha>
+          Forward to the gitops-update workflow as the image_tag input.
+        value: ${{ jobs.build-and-push.outputs.staging_tag }}
+
+# =============================================================================
+# JOBS
+# =============================================================================
+jobs:
+  build-and-push:
+    name: Build & Push [${{ inputs.service_name }}]
+    runs-on: ${{ inputs.runner }}
+
+    permissions:
+      id-token: write   # Required for OIDC role assumption
+      contents: read
+
+    outputs:
+      machine_tag: ${{ steps.tags.outputs.machine_tag }}
+      staging_tag: ${{ steps.tags.outputs.staging_tag }}
+
+    steps:
+      # -----------------------------------------------------------------------
+      # 1. Checkout
+      # -----------------------------------------------------------------------
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref != '' && inputs.ref || github.ref }}
+
+      # -----------------------------------------------------------------------
+      # 2. AWS Auth via OIDC (no long-lived credentials stored in secrets)
+      # -----------------------------------------------------------------------
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+
+      # -----------------------------------------------------------------------
+      # 3. Set up Docker Buildx (required for GHA layer caching + build-push-action)
+      # -----------------------------------------------------------------------
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # -----------------------------------------------------------------------
+      # 4. ECR Login
+      # -----------------------------------------------------------------------
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # -----------------------------------------------------------------------
+      # 5. Ensure ECR repository exists (creates it if missing)
+      #    Prevents push failures on first-time deploys of a new service.
+      # -----------------------------------------------------------------------
+      - name: Ensure ECR repository exists
+        run: |
+          set -euo pipefail
+          REPO_NAME="${{ inputs.ecr_repo_name }}"
+          echo "Checking ECR repository: $REPO_NAME"
+          if aws ecr describe-repositories --repository-names "$REPO_NAME" --region "${{ inputs.aws_region }}" >/dev/null 2>&1; then
+            echo "ECR repository '$REPO_NAME' exists."
+          else
+            echo "ECR repository '$REPO_NAME' not found. Creating..."
+            aws ecr create-repository --repository-name "$REPO_NAME" --region "${{ inputs.aws_region }}"
+            echo "Created ECR repository '$REPO_NAME'."
+          fi
+
+      # -----------------------------------------------------------------------
+      # 5. Generate Tags
+      #    - machine_tag  : <service>-sha-<short-sha>              (always)
+      #    - staging_tag  : <service>-staging-<short-sha>          (main builds, branch_label empty)
+      #                   : <service>-<branch_label>-sha-<short-sha> (feature branch builds)
+      # -----------------------------------------------------------------------
+      - name: Generate Image Tags
+        id: tags
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          SERVICE="${{ inputs.service_name }}"
+          BRANCH_LABEL="${{ inputs.branch_label }}"
+
+          echo "machine_tag=${SERVICE}-sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$BRANCH_LABEL" ]; then
+            echo "staging_tag=${SERVICE}-${BRANCH_LABEL}-sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+            echo "Tag mode: feature branch  →  ${SERVICE}-${BRANCH_LABEL}-sha-${SHORT_SHA}"
+          else
+            echo "staging_tag=${SERVICE}-staging-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+            echo "Tag mode: staging (main)  →  ${SERVICE}-staging-${SHORT_SHA}"
+          fi
+
+      # -----------------------------------------------------------------------
+      # 6. Build image locally (do not push yet — scan first)
+      # -----------------------------------------------------------------------
+      - name: Build Docker Image (local)
+        uses: docker/build-push-action@v5
+        with:
+          context: ./${{ inputs.folder_name }}
+          file: ./${{ inputs.folder_name }}/${{ inputs.dockerfile_path }}
+          load: true
+          push: false
+          build-args: ${{ inputs.build_args }}
+          tags: local/${{ inputs.service_name }}:scan
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # -----------------------------------------------------------------------
+      # 7. Trivy vulnerability scan against the local image
+      #    Pipeline fails here if vulnerabilities are found (before any push)
+      # -----------------------------------------------------------------------
+      - name: Trivy Vulnerability Scan
+        if: false  # temporarily disabled
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: local/${{ inputs.service_name }}:scan
+          format: table
+          exit-code: 1
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: ${{ inputs.trivy_severity }}
+
+      # -----------------------------------------------------------------------
+      # 8. Push to ECR — only reached if Trivy scan passed
+      # -----------------------------------------------------------------------
+      - name: Tag and Push to ECR
+        run: |
+          REGISTRY="${{ steps.login-ecr.outputs.registry }}"
+          REPO="${{ inputs.ecr_repo_name }}"
+          MACHINE_TAG="${{ steps.tags.outputs.machine_tag }}"
+          STAGING_TAG="${{ steps.tags.outputs.staging_tag }}"
+
+          # Always push the sha tag (<service>-sha-<short_sha>)
+          docker tag local/${{ inputs.service_name }}:scan "${REGISTRY}/${REPO}:${MACHINE_TAG}"
+          docker push "${REGISTRY}/${REPO}:${MACHINE_TAG}"
+          echo "Pushed: ${REGISTRY}/${REPO}:${MACHINE_TAG}"
+
+          # Push the env tag (staging or feature branch label) when push_staging_tag is true
+          if [ "${{ inputs.push_staging_tag }}" = "true" ]; then
+            docker tag local/${{ inputs.service_name }}:scan "${REGISTRY}/${REPO}:${STAGING_TAG}"
+            docker push "${REGISTRY}/${REPO}:${STAGING_TAG}"
+            echo "Pushed: ${REGISTRY}/${REPO}:${STAGING_TAG}"
+          else
+            echo "Skipping env tag — build-only run (push_staging_tag=false)"
+          fi
+

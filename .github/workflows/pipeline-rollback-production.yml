@@ -1,0 +1,85 @@
+# =============================================================================
+# ORCHESTRATION WORKFLOW: Production Rollback Pipeline
+# =============================================================================
+# Location: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/pipeline-rollback-production.yml
+#
+# Top-level pipeline for emergency production rollbacks.
+# All pipeline logic lives here — app repos only pass inputs and secrets.
+#
+# What this does:
+#   Uses ArgoCD's native rollback to restore pods to the previous deployment
+#   revision immediately. This is faster than a gitops PR flow.
+#
+# IMPORTANT — OutOfSync after rollback:
+#   After rollback, ArgoCD will show the app as OutOfSync because the live
+#   state no longer matches gitops-manifests. You must raise a PR in gitops-manifests to
+#   patch the image tag back to the previous version. The workflow prints
+#   step-by-step instructions at the end.
+#
+# ArgoCD app name convention:
+#   {cluster}-{repo-name}
+#   e.g. platform-production-eks-your-service-name
+#        platform-production-eks-your-app-name
+#
+# Usage in app repo (.github/workflows/rollback-production.yml):
+#   jobs:
+#     pipeline:
+#       uses: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/pipeline-rollback-production.yml@main
+#       with:
+#         app_name: platform-production-eks-my-app
+#         cluster:  platform-production-eks
+#       secrets:
+#         argocd_server: ${{ secrets.ARGOCD_SERVER }}
+#         argocd_token:  ${{ secrets.ARGOCD_TOKEN }}
+# =============================================================================
+
+name: Pipeline — Production Rollback (Orchestration)
+
+on:
+  workflow_call:
+    inputs:
+
+      app_name:
+        description: >
+          ArgoCD application name — follows the convention {cluster}-{repo-name}.
+          e.g. platform-production-eks-your-service-name
+        required: true
+        type: string
+
+      cluster:
+        description: 'Target cluster for logging and status output'
+        required: false
+        type: string
+        default: 'platform-production-eks'
+
+      component:
+        description: 'Specific component being rolled back (optional, for guidance output only)'
+        required: false
+        type: string
+        default: ''
+
+      argocd_server:
+        description: 'ArgoCD server URL. Not a secret — pass via vars.ARGOCD_SERVER.'
+        required: true
+        type: string
+
+    secrets:
+      argocd_token:
+        description: 'ArgoCD auth token with read + rollback permissions'
+        required: true
+
+jobs:
+
+  # ── ArgoCD native rollback to previous deployment revision ──────────────────
+  # Immediately restores pods to the previous image.
+  # Does NOT modify gitops-manifests — manual PR required after rollback.
+  rollback:
+    name: Rollback ${{ inputs.app_name }}
+    uses: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/rollback.yml@main
+    with:
+      app_name:      ${{ inputs.app_name }}
+      cluster:       ${{ inputs.cluster }}
+      component:     ${{ inputs.component }}
+      argocd_server: ${{ inputs.argocd_server }}
+    secrets:
+      ARGOCD_TOKEN: ${{ secrets.argocd_token }}

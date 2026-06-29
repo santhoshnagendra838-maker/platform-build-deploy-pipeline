@@ -1,0 +1,53 @@
+# =============================================================================
+# EXAMPLE: Production Rollback
+# =============================================================================
+# Drop this into your app repo as:
+#   .github/workflows/rollback-production.yml
+#
+# Only change the 'with:' block. Everything else is identical across all repos.
+# All pipeline logic lives in platform-actions — no orchestration here.
+#
+# What happens (managed in platform-actions):
+#   - Uses ArgoCD's native rollback to restore pods to the previous deployment
+#   - Immediately restores pods — faster than a gitops PR flow
+#   - Prints step-by-step instructions for the required gitops-manifests manual PR
+#
+# IMPORTANT — OutOfSync after rollback:
+#   ArgoCD will show the app as OutOfSync until you raise a PR in gitops-manifests
+#   to patch the image tag back. The workflow prints exactly what to do.
+#
+# ArgoCD app name convention:
+#   {cluster}-{repo-name}
+#   e.g. platform-production-eks-your-service-name
+#        platform-production-eks-your-app-name
+#
+# HOW TO USE
+#   Actions → Rollback — Production → Run workflow
+#   The app_name input is pre-filled below — adjust only if targeting a
+#   different cluster.
+#
+# SECRETS REQUIRED (set in repo Settings → Secrets)
+#   ARGOCD_SERVER — ArgoCD server hostname (no https://)
+#   ARGOCD_TOKEN  — ArgoCD auth token with rollback permissions
+# =============================================================================
+
+name: Rollback — Production
+
+on:
+  workflow_dispatch:
+    inputs:
+      component:
+        description: 'Specific component being rolled back (optional, for guidance output)'
+        required: false
+        default: ''
+
+jobs:
+  pipeline:
+    uses: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/pipeline-rollback-production.yml@main
+    with:
+      app_name:  platform-production-eks-<repo_name>  # ← change: e.g. platform-production-eks-your-service-name
+      cluster:   platform-production-eks              # ← change per target cluster
+      component: ${{ inputs.component }}
+    secrets:
+      argocd_server: ${{ secrets.ARGOCD_SERVER }}
+      argocd_token:  ${{ secrets.ARGOCD_TOKEN }}

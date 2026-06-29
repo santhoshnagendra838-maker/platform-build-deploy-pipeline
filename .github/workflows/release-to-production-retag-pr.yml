@@ -1,0 +1,320 @@
+name: Release To Production Retag And PR (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      ecr_repo_name:
+        description: ECR repository name that stores all component images.
+        required: true
+        type: string
+      aws_role_arn:
+        description: IAM role ARN for OIDC authentication.
+        required: true
+        type: string
+      aws_region:
+        description: AWS region where ECR is hosted.
+        required: false
+        type: string
+        default: us-east-2
+      gitops_repo:
+        description: GitOps repository slug.
+        required: false
+        type: string
+        default: santhoshnagendra838-maker/gitops-manifests
+      gitops_branch:
+        description: Base branch in GitOps repository.
+        required: false
+        type: string
+        default: main
+      cluster:
+        description: Target cluster name.
+        required: false
+        type: string
+        default: platform-production-eks
+      pr_branch_prefix:
+        description: Prefix used for auto-created GitOps PR branches.
+        required: false
+        type: string
+        default: chore/gitops-prod
+      max_depth:
+        description: Max folder depth to discover component Dockerfiles.
+        required: false
+        type: number
+        default: 4
+      runner:
+        description: Runner label.
+        required: false
+        type: string
+        default: ubuntu-latest
+    secrets:
+      gitops_app_id:
+        description: GitHub App ID for gitops-ci app.
+        required: true
+      gitops_app_private_key:
+        description: GitHub App private key for gitops-ci app.
+        required: true
+
+jobs:
+  release-retag-and-promote:
+    name: Release Retag And Promote
+    runs-on: ${{ inputs.runner }}
+
+    permissions:
+      contents: write
+      id-token: write
+
+    steps:
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.gitops_app_id }}
+          private-key: ${{ secrets.gitops_app_private_key }}
+          owner: santhoshnagendra838-maker
+          repositories: gitops-manifests
+
+      - name: Checkout Application Repository
+        uses: actions/checkout@v4
+
+      - name: Create Release Tag And GitHub Release
+        id: release
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const now = new Date();
+            const yyyy = now.getUTCFullYear();
+            const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
+            const dd = String(now.getUTCDate()).padStart(2, '0');
+            const baseTag = `v${yyyy}${mm}${dd}`;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const sha = context.sha;
+
+            const refs = await github.paginate(github.rest.git.listMatchingRefs, {
+              owner,
+              repo,
+              ref: `tags/${baseTag}`,
+              per_page: 100,
+            });
+
+            const tagRegex = new RegExp(`^refs/tags/${baseTag}(?:\\.(\\d+))?$`);
+            let maxSuffix = -1;
+            for (const ref of refs) {
+              const match = ref.ref.match(tagRegex);
+              if (!match) continue;
+              const suffix = match[1] ? Number(match[1]) : 0;
+              if (Number.isFinite(suffix) && suffix > maxSuffix) {
+                maxSuffix = suffix;
+              }
+            }
+
+            const releaseTag = maxSuffix < 0 ? baseTag : `${baseTag}.${maxSuffix + 1}`;
+
+            await github.rest.git.createRef({
+              owner,
+              repo,
+              ref: `refs/tags/${releaseTag}`,
+              sha,
+            });
+
+            await github.rest.repos.createRelease({
+              owner,
+              repo,
+              tag_name: releaseTag,
+              name: releaseTag,
+              target_commitish: sha,
+              generate_release_notes: true,
+              draft: false,
+              prerelease: false,
+            });
+
+            core.info(`Created release tag ${releaseTag}`);
+            core.setOutput('release_tag', releaseTag);
+
+      - name: Discover Components
+        id: discover
+        run: |
+          set -euo pipefail
+
+          SERVICES=$(find . -maxdepth ${{ inputs.max_depth }} -name Dockerfile ! -path './.git/*' \
+            | sed 's|^\./||' \
+            | xargs -n1 dirname \
+            | sort -u)
+
+          # Handle single-component repos where Dockerfile is at the repo root.
+          # dirname returns "." for root-level Dockerfiles — replace with the repo name
+          # so downstream steps can match ECR tags and gitops values files correctly.
+          if [[ "$SERVICES" == "." ]]; then
+            SERVICES="${GITHUB_REPOSITORY##*/}"
+          fi
+
+          if [[ -z "$SERVICES" ]]; then
+            echo "ERROR: No component folders with Dockerfile found."
+            exit 1
+          fi
+
+          {
+            echo "services<<EOF"
+            printf '%s\n' "$SERVICES"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: Retag Latest Staging Images To Release Tags
+        id: retag
+        env:
+          REPO: ${{ inputs.ecr_repo_name }}
+          REGION: ${{ inputs.aws_region }}
+          RELEASE_TAG: ${{ steps.release.outputs.release_tag }}
+          SERVICES: ${{ steps.discover.outputs.services }}
+        run: |
+          set -euo pipefail
+
+          TAG_MAP='{}'
+
+          while IFS= read -r SERVICE; do
+            [ -z "$SERVICE" ] && continue
+
+            SOURCE_PREFIX="${SERVICE}-staging-"
+
+            # Select the latest staging tag for this service from describe-images.
+            # Sort by pushed time and then by tag for deterministic tie-breaking
+            # when multiple tags point to the same digest/time.
+            LATEST_SOURCE_TAG=$(aws ecr describe-images \
+              --repository-name "$REPO" \
+              --region "$REGION" \
+              --output json | jq -r \
+              --arg p "$SOURCE_PREFIX" \
+              '[.imageDetails[]
+                | select(.imageTags != null)
+                | . as $d
+                | ($d.imageTags[] | select(startswith($p))) as $t
+                | {tag: $t, pushed: ($d.imagePushedAt // "") }]
+               | sort_by([.pushed, .tag])
+               | last
+               | .tag // empty')
+
+            if [[ -z "$LATEST_SOURCE_TAG" ]]; then
+              echo "ERROR: No source image tag found for ${SERVICE} with prefix ${SOURCE_PREFIX}"
+              exit 1
+            fi
+
+            SOURCE_SHA="${LATEST_SOURCE_TAG#${SOURCE_PREFIX}}"
+            TARGET_TAG="${SERVICE}-${RELEASE_TAG}-sha-${SOURCE_SHA}"
+
+            IMAGE_MANIFEST=$(aws ecr batch-get-image \
+              --repository-name "$REPO" \
+              --region "$REGION" \
+              --image-ids imageTag="$LATEST_SOURCE_TAG" \
+              --query 'images[0].imageManifest' \
+              --output text)
+
+            if [[ -z "$IMAGE_MANIFEST" || "$IMAGE_MANIFEST" == "None" ]]; then
+              echo "ERROR: Unable to fetch image manifest for ${REPO}:${LATEST_SOURCE_TAG}"
+              exit 1
+            fi
+
+            aws ecr put-image \
+              --repository-name "$REPO" \
+              --region "$REGION" \
+              --image-tag "$TARGET_TAG" \
+              --image-manifest "$IMAGE_MANIFEST" >/dev/null
+
+            TAG_MAP=$(echo "$TAG_MAP" | jq -c --arg s "$SERVICE" --arg t "$TARGET_TAG" '. + {($s): $t}')
+
+            echo "Service: $SERVICE"
+            echo "Source : ${REPO}:${LATEST_SOURCE_TAG}"
+            echo "Target : ${REPO}:${TARGET_TAG}"
+          done <<< "$SERVICES"
+
+          echo "tag_map=$TAG_MAP" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout GitOps Repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.gitops_repo }}
+          token: ${{ steps.app-token.outputs.token }}
+          ref: ${{ inputs.gitops_branch }}
+          path: gitops
+
+      - name: Install yq
+        run: |
+          YQ_VERSION="v4.44.1"
+          wget -qO /usr/local/bin/yq \
+            "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64"
+          chmod +x /usr/local/bin/yq
+          yq --version
+
+      - name: Patch GitOps Values With Exact Release Tags
+        id: patch
+        env:
+          TAG_MAP: ${{ steps.retag.outputs.tag_map }}
+          SERVICES: ${{ steps.discover.outputs.services }}
+        run: |
+          set -euo pipefail
+
+          APP_NAME="${GITHUB_REPOSITORY##*/}"
+          PATCHED=0
+          ERRORS=0
+
+          while IFS= read -r SERVICE; do
+            [ -z "$SERVICE" ] && continue
+
+            TARGET_TAG=$(echo "$TAG_MAP" | jq -r --arg s "$SERVICE" '.[$s] // empty')
+            FILE="gitops/clusters/${{ inputs.cluster }}/apps/${APP_NAME}/values_${SERVICE}.yaml"
+
+            if [[ -z "$TARGET_TAG" ]]; then
+              echo "::error::No computed release tag found for $SERVICE"
+              ERRORS=$((ERRORS + 1))
+              continue
+            fi
+
+            if [[ ! -f "$FILE" ]]; then
+              echo "::error::Values file not found: $FILE"
+              ERRORS=$((ERRORS + 1))
+              continue
+            fi
+
+            TARGET_TAG="$TARGET_TAG" yq e '.image.tag = strenv(TARGET_TAG)' -i "$FILE"
+            yq e '.git_commit = strenv(GITHUB_SHA)' -i "$FILE"
+            yq e '.buildNumber = strenv(GITHUB_RUN_NUMBER)' -i "$FILE"
+            PATCHED=$((PATCHED + 1))
+          done <<< "$SERVICES"
+
+          echo "patched=$PATCHED" >> "$GITHUB_OUTPUT"
+
+          if [[ "$ERRORS" -gt 0 ]]; then
+            echo "::error::$ERRORS service(s) failed while patching values files."
+            exit 1
+          fi
+
+      - name: Create Production Promotion PR
+        uses: peter-evans/create-pull-request@v6
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          path: gitops
+          commit-message: >-
+            chore(gitops): [${{ inputs.cluster }}] ${{ github.event.repository.name }}
+            promote ${{ steps.patch.outputs.patched }} service(s)
+          title: >-
+            chore(gitops): [${{ inputs.cluster }}] ${{ github.event.repository.name }}
+            promote ${{ steps.patch.outputs.patched }} service(s)
+          body: |
+            Automated production promotion PR.
+
+            - Cluster: ${{ inputs.cluster }}
+            - App: ${{ github.event.repository.name }}
+            - Updated services: ${{ steps.patch.outputs.patched }}
+            - Release tag: ${{ steps.release.outputs.release_tag }}
+            - Triggered by: ${{ github.repository }} @ ${{ github.sha }}
+          branch: >-
+            ${{ inputs.pr_branch_prefix }}/${{ github.event.repository.name }}/${{ inputs.cluster }}-${{ github.sha }}-${{ github.run_id }}
+          base: ${{ inputs.gitops_branch }}
+          delete-branch: true
+          add-paths: |
+            clusters/${{ inputs.cluster }}/apps/${{ github.event.repository.name }}/

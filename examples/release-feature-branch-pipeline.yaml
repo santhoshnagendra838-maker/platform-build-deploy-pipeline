@@ -1,0 +1,69 @@
+# =============================================================================
+# EXAMPLE: Feature Branch Deploy to Staging
+# =============================================================================
+# Drop this into your app repo as:
+#   .github/workflows/release-feature-branch.yml
+#
+# Only change the 'with:' block. Everything else is identical across all repos.
+# All pipeline logic lives in platform-actions — no orchestration here.
+#
+# HOW TO USE
+#   Actions → Deploy Feature Branch to Staging → Run workflow
+#   1. GitHub shows "Use workflow from: [branch dropdown]" — select your branch
+#   2. Select the target staging cluster from the dropdown
+#   3. Click Run workflow
+#
+#   The branch dropdown is GitHub's native selector and lists all branches
+#   in this repo automatically. No need to type a branch name manually.
+#
+# WHAT IT DOES (full staging pipeline against your branch)
+#   - Discovers all services on the selected branch
+#   - Syncs .env.staging → SSM (in parallel with build)
+#   - Builds all services and pushes to ECR with staging tag
+#   - Updates gitops-manifests with new image tags
+#   - Triggers ArgoCD sync and waits for healthy
+#
+# NEVER triggered automatically — manual dispatch only.
+# Branch 'main' is blocked — use release-staging.yml for main deploys.
+# Cluster is validated server-side — only staging clusters are accepted.
+#
+# SECRETS REQUIRED (set in repo Settings → Secrets)
+#   AWS_ROLE_ARN                  — IAM role for SSM sync (ECR uses default role)
+#   PSI_GITOPS_CI_APP_ID          — GitHub App ID for gitops-manifests write access
+#   PSI_GITOPS_CI_APP_PRIVATE_KEY — GitHub App private key
+#   ARGOCD_TOKEN                  — ArgoCD API token (read + sync permissions)
+# =============================================================================
+
+name: Deploy Feature Branch to Staging
+
+on:
+  workflow_dispatch:
+    inputs:
+      cluster:
+        description: 'Target staging cluster'
+        required: true
+        type: choice
+        options:
+          - platform-staging-eks
+          - eu-platform-staging-eks
+      reason:
+        description: 'Reason for this deploy (optional — shows in run history)'
+        required: false
+        default: ''
+
+jobs:
+  pipeline:
+    uses: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/pipeline-feature-branch.yml@main
+    with:
+      repo_name:     <repo_name>              # ← change: e.g. your-service-name
+      ecr_repo_name: <ecr_repo_name>          # ← change: e.g. your-service-name
+      branch:        ${{ github.ref_name }}   # set automatically from the branch dropdown above
+      cluster:       ${{ inputs.cluster }}
+      env_file:      .env.staging
+      argocd_server: <argocd_server>          # ← change: e.g. https://argocd.staging.your-domain.com
+      reason:        ${{ inputs.reason }}
+    secrets:
+      aws_role_arn:           ${{ secrets.AWS_ROLE_ARN }}
+      gitops_app_id:          ${{ secrets.PSI_GITOPS_CI_APP_ID }}
+      gitops_app_private_key: ${{ secrets.PSI_GITOPS_CI_APP_PRIVATE_KEY }}
+      argocd_token:           ${{ secrets.ARGOCD_TOKEN }}

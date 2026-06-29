@@ -1,0 +1,50 @@
+# =============================================================================
+# EXAMPLE: Staging Release Pipeline
+# =============================================================================
+# Drop this into your app repo as:
+#   .github/workflows/release-staging.yml
+#
+# Only change the 'with:' block. Everything else is identical across all repos.
+# All pipeline logic lives in platform-actions — no orchestration here.
+#
+# Job flow (managed in platform-actions):
+#   discover-services ──▶ build-all (matrix) ──┐
+#                                               ├──▶ gitops-update ──▶ argocd-sync ──▶ wait-healthy
+#   sync-ssm ──────────────────────────────────┘
+#
+# Always builds ALL services on every run — no change detection.
+# This means every scenario works the same way:
+#   - Code change     → push to main
+#   - Env change      → push to main (.env.staging edited)
+#   - Secret change   → workflow_dispatch from UI (no file to push)
+#   - Re-run          → workflow_dispatch from UI
+#
+# SECRETS REQUIRED (set in repo Settings → Secrets)
+#   AWS_ROLE_ARN                  — IAM role for SSM sync (ECR uses default role)
+#   PSI_GITOPS_CI_APP_ID          — GitHub App ID for gitops-manifests write access
+#   PSI_GITOPS_CI_APP_PRIVATE_KEY — GitHub App private key
+#   ARGOCD_TOKEN                  — ArgoCD API token (read + sync permissions)
+# =============================================================================
+
+name: Release — Staging
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  pipeline:
+    uses: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/pipeline-staging.yml@main
+    with:
+      repo_name:     <repo_name>              # ← change: e.g. your-service-name
+      ecr_repo_name: <ecr_repo_name>          # ← change: e.g. your-service-name
+      cluster:       platform-staging-eks          # ← change if deploying to eu-platform-staging-eks
+      env_file:      .env.staging
+      argocd_server: <argocd_server>          # ← change: e.g. https://argocd.staging.your-domain.com
+    secrets:
+      aws_role_arn:           ${{ secrets.AWS_ROLE_ARN }}
+      gitops_app_id:          ${{ secrets.PSI_GITOPS_CI_APP_ID }}
+      gitops_app_private_key: ${{ secrets.PSI_GITOPS_CI_APP_PRIVATE_KEY }}
+      argocd_token:           ${{ secrets.ARGOCD_TOKEN }}

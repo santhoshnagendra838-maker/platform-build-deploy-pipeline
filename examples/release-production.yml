@@ -1,0 +1,43 @@
+# =============================================================================
+# EXAMPLE: Production Release Pipeline
+# =============================================================================
+# Drop this into your app repo as:
+#   .github/workflows/release-production.yml
+#
+# Only change the 'with:' block. Everything else is identical across all repos.
+# All pipeline logic lives in platform-actions — no orchestration here.
+#
+# What happens (managed in platform-actions):
+#   1. Syncs .env.prod → SSM for the target cluster
+#   2. Finds the latest <service>-staging-<sha> image in ECR
+#   3. Retags it to <service>-<release_tag>-sha-<sha>
+#   4. Creates a dated GitHub Release (e.g. v20260616) on this repo
+#   5. Opens a PR in gitops-manifests with the new image tags
+#   → ArgoCD syncs automatically once the PR is merged
+#
+# No Docker build. No direct push to gitops-manifests.
+# Production uses a PR-gated flow for auditability and safety.
+#
+# SECRETS REQUIRED (set in repo Settings → Secrets)
+#   AWS_ROLE_ARN             — IAM role for SSM sync
+#   PSI_GITOPS_CI_APP_ID     — GitHub App ID for gitops-manifests PR creation
+#   PSI_GITOPS_CI_APP_PRIVATE_KEY — GitHub App private key
+# =============================================================================
+
+name: Release — Production
+
+on:
+  workflow_dispatch:
+
+jobs:
+  pipeline:
+    uses: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/pipeline-production.yml@main
+    with:
+      repo_name:     <repo_name>              # ← change: e.g. your-service-name
+      ecr_repo_name: <ecr_repo_name>          # ← change: e.g. your-service-name
+      cluster:       platform-production-eks       # ← change per target cluster
+      env_file:      .env.prod
+    secrets:
+      aws_role_arn:           ${{ secrets.AWS_ROLE_ARN }}
+      gitops_app_id:          ${{ secrets.PSI_GITOPS_CI_APP_ID }}
+      gitops_app_private_key: ${{ secrets.PSI_GITOPS_CI_APP_PRIVATE_KEY }}

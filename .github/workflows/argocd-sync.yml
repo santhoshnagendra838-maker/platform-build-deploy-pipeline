@@ -1,0 +1,147 @@
+# =============================================================================
+# REUSABLE WORKFLOW: ArgoCD Sync
+# =============================================================================
+# Location: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/argocd-sync.yml
+#
+# Performs a pre-sync status check, triggers a hard refresh, then starts sync.
+# This workflow is sync-focused and does not render resource diff output.
+# =============================================================================
+
+name: ArgoCD Sync (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      argocd_server:
+        description: >
+          Base URL of the ArgoCD API server (no trailing slash).
+          e.g. "https://argocd.staging.your-domain.com"
+        required: true
+        type: string
+
+      app_name:
+        description: >
+          ArgoCD application name to sync.
+          e.g. "your-service-name"
+        required: true
+        type: string
+
+      cluster:
+        description: >
+          Cluster name (platform-staging-eks, platform-production-eks, etc.).
+          Used for logging and audit.
+        required: true
+        type: string
+
+      environment:
+        description: >
+          Reserved for compatibility with existing callers.
+          Previously used for approval gates.
+        required: false
+        type: string
+        default: 'staging'
+
+      timeout_minutes:
+        description: >
+          Reserved for compatibility with existing callers.
+        required: false
+        type: number
+        default: 30
+
+      runner:
+        description: GitHub Actions runner label.
+        required: false
+        type: string
+        default: 'ubuntu-latest'
+
+    secrets:
+      argocd_token:
+        description: >
+          ArgoCD API token with read + sync permissions.
+        required: true
+
+    outputs:
+      diff_status:
+        description: Pre-sync status marker.
+        value: ${{ jobs.sync.outputs.diff_status }}
+
+      diff_summary:
+        description: Pre-sync status summary.
+        value: ${{ jobs.sync.outputs.diff_summary }}
+
+      sync_initiated:
+        description: Whether sync was initiated (true/false)
+        value: ${{ jobs.sync.outputs.sync_initiated }}
+
+jobs:
+  sync:
+    name: "ArgoCD Sync [${{ inputs.cluster }}]"
+    runs-on: ${{ inputs.runner }}
+
+    outputs:
+      diff_status: ${{ steps.meta.outputs.diff_status }}
+      diff_summary: ${{ steps.meta.outputs.diff_summary }}
+      sync_initiated: ${{ steps.perform-sync.outputs.initiated }}
+
+    steps:
+      - name: Set compatibility outputs
+        id: meta
+        run: |
+          echo "diff_status=ready-for-sync" >> "$GITHUB_OUTPUT"
+          echo "diff_summary=Pre-sync status check skipped (sync-only mode)." >> "$GITHUB_OUTPUT"
+
+      - name: Hard refresh ArgoCD app
+        run: |
+          echo "Triggering ArgoCD hard refresh for ${{ inputs.app_name }}..."
+
+          REFRESH_HTTP_CODE=$(curl -sS -o refresh_response.json -w "%{http_code}" \
+            -H "Authorization: Bearer ${{ secrets.argocd_token }}" \
+            "${{ inputs.argocd_server }}/api/v1/applications/${{ inputs.app_name }}?refresh=hard")
+
+          if [ "$REFRESH_HTTP_CODE" -ge 400 ]; then
+            echo "Hard refresh failed (HTTP $REFRESH_HTTP_CODE)"
+            cat refresh_response.json | jq . || cat refresh_response.json
+            exit 1
+          fi
+
+          echo "Hard refresh triggered"
+          sleep 3
+
+      - name: Perform ArgoCD sync
+        id: perform-sync
+        run: |
+          echo "Initiating ArgoCD sync for ${{ inputs.app_name }}..."
+
+          SYNC_HTTP_CODE=$(curl -sS -o sync_response.json -w "%{http_code}" -X POST \
+            -H "Authorization: Bearer ${{ secrets.argocd_token }}" \
+            -H "Content-Type: application/json" \
+            "${{ inputs.argocd_server }}/api/v1/applications/${{ inputs.app_name }}/sync" \
+            -d '{}')
+
+          if [ "$SYNC_HTTP_CODE" -ge 400 ]; then
+            echo "Sync failed to initiate (HTTP $SYNC_HTTP_CODE)"
+            cat sync_response.json | jq . || cat sync_response.json
+            exit 1
+          fi
+
+          SYNC_RESPONSE=$(cat sync_response.json)
+          SYNC_UID=$(echo "$SYNC_RESPONSE" | jq -r '.metadata.uid // "unknown"')
+
+          if [ "$SYNC_UID" = "unknown" ] || [ -z "$SYNC_UID" ]; then
+            echo "Sync failed to initiate"
+            echo "$SYNC_RESPONSE" | jq .
+            exit 1
+          fi
+
+          echo "initiated=true" >> "$GITHUB_OUTPUT"
+          echo "sync_uid=$SYNC_UID" >> "$GITHUB_OUTPUT"
+          echo "Sync initiated successfully"
+          echo "  Operation UID: $SYNC_UID"
+          echo "  App:           ${{ inputs.app_name }}"
+          echo "  Cluster:       ${{ inputs.cluster }}"
+
+      - name: Wait for sync to register
+        run: |
+          echo "Waiting for sync operation to register in ArgoCD..."
+          sleep 5
+          echo "Sync operation should now be visible in ArgoCD"

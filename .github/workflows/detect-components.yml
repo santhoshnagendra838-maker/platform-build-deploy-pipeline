@@ -1,0 +1,147 @@
+# =============================================================================
+# REUSABLE WORKFLOW: Discover Services
+# =============================================================================
+# Location: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/detect-components.yml
+#
+# Scans the repo for every folder containing a Dockerfile and returns them
+# all as a GitHub Actions matrix. No change detection — always builds every
+# service discovered. Adding a new component = adding a Dockerfile, nothing else.
+#
+# Called by pipeline orchestration workflows like this:
+#   uses: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/detect-components.yml@main
+# =============================================================================
+
+name: Detect Changed Components (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: >
+          Git ref (branch, tag, or SHA) to check out.
+          Leave empty to use the default ref of the triggering event (github.ref).
+          Set explicitly for feature-branch builds where the workflow file lives
+          on main but the code to build is on a different branch.
+        required: false
+        type: string
+        default: ''
+
+      max_depth:
+        description: >
+          How many directory levels deep to search for Dockerfiles.
+          Default 4 covers most monorepo structures.
+        required: false
+        type: number
+        default: 4
+
+      runner:
+        description: GitHub Actions runner label.
+        required: false
+        type: string
+        default: 'ubuntu-latest'
+
+    outputs:
+      matrix:
+        description: >
+          JSON matrix string in GitHub Actions format.
+          e.g. {"include":[{"service":"auth-token-service","folder":"auth-token-service"}]}
+          Feed directly into strategy.matrix via fromJson() in the caller.
+        value: ${{ jobs.detect.outputs.matrix }}
+
+      has_components:
+        description: >
+          "true" if at least one Dockerfile was found, "false" otherwise.
+        value: ${{ jobs.detect.outputs.has_components }}
+
+      short_sha:
+        description: >
+          First 7 characters of the commit SHA.
+          Used to construct image tags downstream.
+        value: ${{ jobs.detect.outputs.short_sha }}
+
+# =============================================================================
+# JOBS
+# =============================================================================
+jobs:
+  detect:
+    name: Detect Changed Components
+    runs-on: ${{ inputs.runner }}
+
+    outputs:
+      matrix:         ${{ steps.build-matrix.outputs.matrix }}
+      has_components: ${{ steps.build-matrix.outputs.has_components }}
+      short_sha:      ${{ steps.short-sha.outputs.short_sha }}
+
+    steps:
+      # -----------------------------------------------------------------------
+      # 1. Checkout
+      # -----------------------------------------------------------------------
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref != '' && inputs.ref || github.ref }}
+
+      # -----------------------------------------------------------------------
+      # 2. Compute short SHA for image tagging downstream
+      # -----------------------------------------------------------------------
+      - name: Compute short SHA
+        id: short-sha
+        run: echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      # -----------------------------------------------------------------------
+      # 3. Discover every folder that contains a Dockerfile.
+      #    All discovered services are returned — no change filtering.
+      #    Handles three layouts:
+      #      - Pure single-component: Dockerfile at root only
+      #      - Pure multi-component:  Dockerfiles in subfolders only
+      #      - Hybrid:                Dockerfile at root AND in subfolders
+      #    Root Dockerfiles use the repo name as the service name (folder: ".").
+      #    Subfolder Dockerfiles use the folder name as the service name.
+      # -----------------------------------------------------------------------
+      - name: Discover and build matrix
+        id: build-matrix
+        run: |
+          FOLDER_MAP="{}"
+          SERVICES=()
+
+          while IFS= read -r dockerfile; do
+            dir=$(dirname "$dockerfile" | sed 's|^\./||')
+            if [ "$dir" == "." ]; then
+              # Root-level Dockerfile — only include if ./Dockerfile actually exists.
+              # Guards against symlinks or unusual find output producing a "." dir
+              # on repos that have no real root Dockerfile.
+              if [ ! -f "Dockerfile" ]; then
+                echo "  Skipping: find returned a root-level entry but ./Dockerfile does not exist."
+                continue
+              fi
+              svc=$(basename "$GITHUB_REPOSITORY")
+              folder="."
+            else
+              # Use the top-level folder as the service name so Docker image
+              # tags never contain slashes (e.g. call-activity-report/src → call-activity-report).
+              # The full path is kept as the build context.
+              # If the gitops-manifests component name differs, use component_name_map
+              # in gitops-update-batch to remap at deploy time.
+              svc=$(echo "$dir" | cut -d'/' -f1)
+              folder="$dir"
+            fi
+            FOLDER_MAP=$(echo "$FOLDER_MAP" | jq -c --arg svc "$svc" --arg folder "$folder" '. + {($svc): $folder}')
+            SERVICES+=("$svc")
+            echo "  Found component: $svc (folder: $folder)"
+          done < <(find . -maxdepth ${{ inputs.max_depth }} -name "Dockerfile" ! -path "./.git/*")
+
+          if [ ${#SERVICES[@]} -eq 0 ]; then
+            echo "has_components=false" >> "$GITHUB_OUTPUT"
+            echo "matrix={\"include\":[]}" >> "$GITHUB_OUTPUT"
+            echo "No Dockerfiles found."
+            exit 0
+          fi
+
+          CHANGED=$(echo "$FOLDER_MAP" | jq -c 'keys')
+          MATRIX=$(echo "$CHANGED" | jq -c \
+            --argjson map "$FOLDER_MAP" \
+            '{include: [.[] | {service: ., folder: ($map[.] // .)}]}')
+
+          echo "Matrix: $MATRIX"
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          echo "has_components=true" >> "$GITHUB_OUTPUT"

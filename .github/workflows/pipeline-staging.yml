@@ -1,0 +1,240 @@
+# =============================================================================
+# ORCHESTRATION WORKFLOW: Staging Pipeline
+# =============================================================================
+# Location: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/pipeline-staging.yml
+#
+# Top-level pipeline called by app repos on push to main or workflow_dispatch.
+# All pipeline logic lives here — app repos only pass inputs and secrets.
+#
+# Design: always build ALL components on every run (no change detection).
+# This eliminates edge cases around re-runs, env-only changes, and secret-only
+# updates. Docker layer caching keeps unchanged service builds fast.
+#
+# Job flow (linear — no conditional gates):
+#
+#   discover-services ──▶ build-all (matrix) ──┐
+#                                               ├──▶ gitops-update ──▶ argocd-sync ──▶ wait-healthy
+#   sync-ssm ──────────────────────────────────┘
+#
+# Scenario coverage:
+#   Code change only       → push to main → full pipeline ✅
+#   Env change only        → push to main (.env.staging edited) → full pipeline ✅
+#   Secret change only     → no file changed → workflow_dispatch from UI → full pipeline ✅
+#   Code + env/secret      → push to main → full pipeline ✅
+#   Re-run after failure   → workflow_dispatch from UI → full pipeline ✅
+#
+# Usage in app repo (.github/workflows/release-staging.yml):
+#   jobs:
+#     pipeline:
+#       uses: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/pipeline-staging.yml@main
+#       with:
+#         repo_name:     my-app
+#         ecr_repo_name: my-app
+#         cluster:       platform-staging-eks
+#         env_file:      .env.staging
+#         argocd_server: https://argocd.staging.your-domain.com
+#       secrets:
+#         aws_role_arn:           ${{ secrets.AWS_ROLE_ARN }}
+#         gitops_app_id:          ${{ secrets.PSI_GITOPS_CI_APP_ID }}
+#         gitops_app_private_key: ${{ secrets.PSI_GITOPS_CI_APP_PRIVATE_KEY }}
+#         argocd_token:           ${{ secrets.ARGOCD_TOKEN }}
+# =============================================================================
+
+name: Pipeline — Staging (Orchestration)
+
+on:
+  workflow_call:
+    inputs:
+
+      repo_name:
+        description: 'App repo name — used for SSM path and gitops values path'
+        required: true
+        type: string
+
+      app_folder:
+        description: >
+          Folder name under clusters/{cluster}/apps/ in gitops-manifests.
+          Defaults to repo_name when not set.
+          Override when the ArgoCD namespace (derived from the folder name by the
+          ApplicationSet) must differ from the repo name.
+          Example: repo_name = waste-management-api, app_folder = waste-management
+        required: false
+        type: string
+        default: ''
+
+      component_name_map:
+        description: >
+          Optional JSON object mapping detect-components service names to the
+          component names used in gitops-manifests, for cases where they differ.
+          e.g. '{"call-activity-report":"dial-list-loader"}'
+        required: false
+        type: string
+        default: '{}'
+
+      ecr_repo_name:
+        description: 'ECR repository name (e.g. your-service-name)'
+        required: true
+        type: string
+
+      cluster:
+        description: 'Staging cluster (platform-staging-eks or eu-platform-staging-eks)'
+        required: false
+        type: string
+        default: 'platform-staging-eks'
+
+      env_file:
+        description: 'Env file to sync to SSM (e.g. .env.staging)'
+        required: false
+        type: string
+        default: '.env.staging'
+
+      aws_region:
+        required: false
+        type: string
+        default: 'us-east-2'
+
+      aws_role_arn:
+        description: 'IAM role ARN for OIDC authentication (ECR push)'
+        required: false
+        type: string
+        default: 'arn:aws:iam::<AWS_ACCOUNT_ID>:role/platform-github-ci-role'
+
+      argocd_server:
+        description: >
+          ArgoCD API server URL (no trailing slash).
+          e.g. "https://argocd.staging.your-domain.com"
+        required: true
+        type: string
+
+    secrets:
+      aws_role_arn:
+        description: 'IAM role ARN for OIDC authentication (SSM sync)'
+        required: true
+      gitops_app_id:
+        description: 'GitHub App ID for gitops-ci'
+        required: true
+      gitops_app_private_key:
+        description: 'GitHub App private key for gitops-ci'
+        required: true
+      argocd_token:
+        description: 'ArgoCD API token with read + sync permissions'
+        required: true
+
+jobs:
+
+  # ── Guard: enforce main-only manual dispatch ─────────────────────────────────
+  # github.event_name and github.ref_name are inherited from the calling
+  # workflow's trigger context in workflow_call — no extra inputs needed.
+  # push events are already restricted to main by the caller's trigger config.
+  # This catches workflow_dispatch runs manually started from a non-main branch.
+  validate-dispatch:
+    name: Validate dispatch branch
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce main-only manual dispatch
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && \
+             [ "${{ github.ref_name }}" != "main" ]; then
+            echo "::error::Staging pipeline can only be dispatched from main. Got: ${{ github.ref_name }}"
+            exit 1
+          fi
+          echo "Branch check passed (event: ${{ github.event_name }}, ref: ${{ github.ref_name }})"
+
+  # ── Step 1: Discover ALL services ───────────────────────────────────────────
+  # Zero SHA → dorny/paths-filter treats every path as changed → returns all
+  # components unconditionally. No diff, no change detection, no edge cases.
+  # short_sha output is derived from the current GITHUB_SHA as usual.
+  discover-services:
+    name: Discover Services
+    needs: validate-dispatch
+    uses: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/detect-components.yml@main
+
+  # ── Step 2a: Sync .env.staging → SSM (parallel with build) ─────────────────
+  # Always runs. Idempotent — safe even if env file is unchanged.
+  # SSM must be populated before gitops-update triggers ArgoCD reconciliation
+  # so Helmfile reads current env values at render time.
+  sync-ssm:
+    name: Sync SSM — ${{ inputs.cluster }}
+    needs: validate-dispatch
+    uses: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/sync-ssm-params.yml@main
+    with:
+      env_file:   ${{ inputs.env_file }}
+      cluster:    ${{ inputs.cluster }}
+      repo_name:  ${{ inputs.repo_name }}
+      aws_region: ${{ inputs.aws_region }}
+      dry_run:    false
+    secrets:
+      aws_role_arn: ${{ secrets.aws_role_arn }}
+
+  # ── Step 2b: Build & push ALL services to ECR (parallel with SSM sync) ──────
+  # Always builds every service regardless of what changed.
+  # Docker layer caching keeps unchanged service builds fast.
+  # fail-fast: false — all services attempt to build; if any fail, gitops-update
+  # is blocked (result != 'success') so nothing partial gets deployed.
+  build-all:
+    name: Build [${{ matrix.service }}]
+    needs: discover-services
+    if: needs.discover-services.outputs.has_components == 'true'
+    strategy:
+      matrix: ${{ fromJson(needs.discover-services.outputs.matrix) }}
+      fail-fast: false
+    uses: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/ecr-build-push.yml@main
+    with:
+      service_name:  ${{ matrix.service }}
+      folder_name:   ${{ matrix.folder }}
+      ecr_repo_name: ${{ inputs.ecr_repo_name }}
+      aws_role_arn:  ${{ inputs.aws_role_arn }}
+      aws_region:    ${{ inputs.aws_region }}
+
+  # ── Step 3: Update GitOps ────────────────────────────────────────────────────
+  # Waits for both SSM sync and all builds to complete successfully.
+  # Commits all image tags in one atomic commit to gitops-manifests.
+  # If the image tag is already current (re-run with same SHA), the commit is
+  # a no-op (git diff --cached --quiet) but the job still exits 0 — allowing
+  # argocd-sync to proceed and re-render Helmfile with fresh SSM values.
+  gitops-update:
+    name: GitOps Update — ${{ inputs.cluster }}
+    needs: [discover-services, build-all, sync-ssm]
+    if: |
+      needs.sync-ssm.result == 'success' &&
+      needs.build-all.result == 'success'
+    uses: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/gitops-update-batch.yml@main
+    with:
+      services_json:        ${{ needs.discover-services.outputs.matrix }}
+      short_sha:            ${{ needs.discover-services.outputs.short_sha }}
+      cluster:              ${{ inputs.cluster }}
+      app_folder:           ${{ inputs.app_folder }}
+      component_name_map:   ${{ inputs.component_name_map }}
+    secrets:
+      gitops_app_id:          ${{ secrets.gitops_app_id }}
+      gitops_app_private_key: ${{ secrets.gitops_app_private_key }}
+
+  # ── Step 4: Trigger ArgoCD sync ─────────────────────────────────────────────
+  # Hard-refreshes the app then initiates sync. ArgoCD auto-sync is DISABLED —
+  # this is the only way pods pick up new images or fresh SSM values.
+  argocd-sync:
+    name: ArgoCD Sync — ${{ inputs.cluster }}
+    needs: gitops-update
+    if: needs.gitops-update.result == 'success'
+    uses: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/argocd-sync.yml@main
+    with:
+      argocd_server: ${{ inputs.argocd_server }}
+      app_name:      ${{ inputs.cluster }}-${{ inputs.app_folder != '' && inputs.app_folder || inputs.repo_name }}
+      cluster:       ${{ inputs.cluster }}
+    secrets:
+      argocd_token: ${{ secrets.argocd_token }}
+
+  # ── Step 5: Wait for ArgoCD Healthy ─────────────────────────────────────────
+  # Polls until Synced + Healthy. Fast-fails on Degraded.
+  # Pipeline turns red immediately if pods fail to come up.
+  argocd-wait-healthy:
+    name: ArgoCD Healthy — ${{ inputs.cluster }}
+    needs: argocd-sync
+    if: needs.argocd-sync.result == 'success'
+    uses: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/argocd-wait-healthy.yml@main
+    with:
+      argocd_server: ${{ inputs.argocd_server }}
+      app_name:      ${{ inputs.cluster }}-${{ inputs.app_folder != '' && inputs.app_folder || inputs.repo_name }}
+      cluster:       ${{ inputs.cluster }}
+    secrets:
+      argocd_token: ${{ secrets.argocd_token }}

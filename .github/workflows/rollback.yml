@@ -1,0 +1,175 @@
+# .github/workflows/rollback.yml
+# Place this file in: platform-build-deploy-pipeline/.github/workflows/rollback.yml
+#
+# PURPOSE:
+#   Emergency rollback for ArgoCD-managed apps on platform-production-eks.
+#   Immediately restores pods to a previous image via ArgoCD rollback.
+#   Does NOT auto-modify gitops-manifests — Git reconciliation is done manually
+#   to avoid unintended side effects in the shared GitOps repo.
+#
+# USAGE (from a service repo):
+#   uses: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/rollback.yml@main
+#   with:
+#     app_name: platform-production-eks-your-app-name   # IMPORTANT: ArgoCD app name
+#     component: user-api                               # optional — for output guidance only
+#   secrets:
+#     ARGOCD_SERVER: ${{ secrets.ARGOCD_SERVER }}
+#     ARGOCD_TOKEN:  ${{ secrets.ARGOCD_TOKEN }}
+#
+# NOTE ON APP NAME:
+#   ArgoCD app names follow the ApplicationSet naming convention:
+#     {cluster}-{repo-name}
+#   e.g. platform-production-eks-your-app-name
+#        platform-production-eks-your-service-name
+#   Do NOT pass just the repo name — ArgoCD will not find the app.
+
+name: ArgoCD Rollback
+
+on:
+  workflow_call:
+    inputs:
+      app_name:
+        description: "ArgoCD application name (e.g. your-app-name)"
+        required: true
+        type: string
+
+      component:
+        description: "Specific component/service being rolled back (e.g. user-api). Used for output guidance only."
+        required: false
+        type: string
+        default: ""
+
+      cluster:
+        description: "Target cluster (default: platform-production-eks)"
+        required: false
+        type: string
+        default: "platform-production-eks"
+
+      argocd_server:
+        description: "ArgoCD server hostname (no https://). Not a secret — pass via vars.ARGOCD_SERVER."
+        required: true
+        type: string
+
+    secrets:
+      ARGOCD_TOKEN:
+        description: "ArgoCD auth token"
+        required: true
+
+jobs:
+  rollback:
+    name: "Rollback ${{ inputs.app_name }} on ${{ inputs.cluster }}"
+    runs-on: ubuntu-latest
+
+    steps:
+      # ------------------------------------------------------------------ #
+      # 1. Install ArgoCD CLI
+      # ------------------------------------------------------------------ #
+      - name: Install ArgoCD CLI
+        run: |
+          curl -sSL -o /usr/local/bin/argocd \
+            https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64
+          chmod +x /usr/local/bin/argocd
+          argocd version --client
+
+      # ------------------------------------------------------------------ #
+      # 2. Login to ArgoCD
+      # ------------------------------------------------------------------ #
+      - name: Login to ArgoCD
+        run: |
+          argocd login "${{ inputs.argocd_server }}" \
+            --auth-token "${{ secrets.ARGOCD_TOKEN }}" \
+            --grpc-web \
+            --insecure
+
+      # ------------------------------------------------------------------ #
+      # 3. Fetch sync history and determine rollback revision
+      # ------------------------------------------------------------------ #
+      - name: Determine rollback revision
+        id: revision
+        run: |
+          echo "Fetching sync history for app: ${{ inputs.app_name }}"
+
+          # Fetch full history as JSON
+          HISTORY=$(argocd app history "${{ inputs.app_name }}" -o json)
+
+          echo "--- Sync History ---"
+          echo "$HISTORY" | jq -r '.[] | "\(.id)\t\(.deployedAt)\t\(.revision[0:12])"' \
+            | column -t -s $'\t'
+          echo "--------------------"
+
+          # Always auto-resolve to the previous successful deployment
+          TARGET_REVISION=$(echo "$HISTORY" | jq -r 'sort_by(.id) | .[-2].id')
+          PREV_TAG=$(echo "$HISTORY" | jq -r 'sort_by(.id) | .[-2].revision[0:12]')
+          echo "Previous revision ID    : $TARGET_REVISION"
+          echo "Previous git commit     : $PREV_TAG"
+
+          echo "target_revision=$TARGET_REVISION" >> "$GITHUB_OUTPUT"
+
+          # Also capture current (bad) revision for the summary
+          CURRENT_TAG=$(echo "$HISTORY" | jq -r 'sort_by(.id) | .[-1].revision[0:12]')
+          echo "current_tag=$CURRENT_TAG" >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------------ #
+      # 4. Execute ArgoCD rollback
+      #    - Immediately restores pods to the previous image
+      #    - App will be OutOfSync until gitops-manifests is manually patched
+      # ------------------------------------------------------------------ #
+      - name: Execute rollback
+        run: |
+          echo "Rolling back ${{ inputs.app_name }} to revision ${{ steps.revision.outputs.target_revision }} ..."
+          argocd app rollback "${{ inputs.app_name }}" "${{ steps.revision.outputs.target_revision }}"
+
+      # ------------------------------------------------------------------ #
+      # 5. Wait for the app to become Healthy
+      # ------------------------------------------------------------------ #
+      - name: Wait for healthy state
+        run: |
+          echo "Waiting for app to become Healthy (timeout: 180s) ..."
+          argocd app wait "${{ inputs.app_name }}" \
+            --health \
+            --timeout 180
+
+      # ------------------------------------------------------------------ #
+      # 6. Print post-rollback status
+      # ------------------------------------------------------------------ #
+      - name: Post-rollback status
+        run: |
+          argocd app get "${{ inputs.app_name }}" --refresh
+
+      # ------------------------------------------------------------------ #
+      # 7. Print manual reconciliation instructions
+      #    Tells the engineer exactly what to do next in gitops-manifests
+      # ------------------------------------------------------------------ #
+      - name: Manual reconciliation instructions
+        run: |
+          echo ""
+          echo "============================================================"
+          echo "  ✅  ROLLBACK COMPLETE — Pods restored"
+          echo "============================================================"
+          echo ""
+          echo "  App      : ${{ inputs.app_name }}"
+          echo "  Cluster  : ${{ inputs.cluster }}"
+          echo "  Rolled back from : ${{ steps.revision.outputs.current_tag }}"
+          echo "  Rolled back to   : revision ${{ steps.revision.outputs.target_revision }}"
+          echo ""
+          echo "  ⚠️  App is now OutOfSync — Git reconciliation required."
+          echo ""
+          echo "  NEXT STEPS:"
+          echo "  -----------------------------------------------------------"
+          echo "  1. Identify the values file in gitops-manifests:"
+          echo "     clusters/${{ inputs.cluster }}/apps/${{ inputs.app_name }}/"
+          if [ -n "${{ inputs.component }}" ]; then
+          echo "     → values_${{ inputs.component }}.yaml"
+          else
+          echo "     → check which values_*.yaml files have the bad image tag"
+          fi
+          echo ""
+          echo "  2. Patch the image tag back to the previous version manually."
+          echo "     (Do NOT use git revert — surgical file edit only)"
+          echo ""
+          echo "  3. Raise a PR on gitops-manifests, get it reviewed, and merge."
+          echo ""
+          echo "  4. Once merged, run:"
+          echo "     argocd app sync ${{ inputs.app_name }}"
+          echo ""
+          echo "============================================================"

@@ -1,0 +1,365 @@
+# sync-ssm-params.yml
+#
+# Reusable workflow — Platform Actions
+# Parses .env.staging or .env.prod and syncs env vars to AWS SSM Parameter Store.
+#
+# SCOPE: env vars only (String type). Secrets are managed directly in SSM
+# by the team — this workflow never touches /secrets/* paths.
+#
+# SSM path conventions (must match Helmfile's get-parameters-by-path calls):
+#   Single-component:  /platform/{cluster}/{repo}/env/{KEY}              (String)
+#   Multi-component:   /platform/{cluster}/{repo}/{component}/env/{KEY}  (String)
+#
+# Single vs multi is auto-detected from the env file structure:
+#   - If the only top-level key matches repo_name → single-component
+#   - If there are multiple top-level keys (or key doesn't match repo_name) → multi-component
+#
+# Intended callers:
+#   release-staging.yml    → env_file: .env.staging,  cluster: platform-staging-eks
+#   release-production.yml → env_file: .env.prod,     cluster: platform-production-eks
+#
+# ── IAM requirements for aws_role_arn ─────────────────────────────────────────
+#   ssm:PutParameter   on /platform/{cluster}/{repo}/*/env/*   (for writing String params)
+#   ssm:GetParameter   on /platform/{cluster}/{repo}/*/env/*   (for --overwrite check)
+#
+#   Note: platform-github-ci-role needs these added to its policy before this workflow
+#   can run. No KMS permissions required — CI only writes String type params.
+# ──────────────────────────────────────────────────────────────────────────────
+
+name: Sync Env Vars to SSM
+
+on:
+  workflow_call:
+    inputs:
+
+      env_file:
+        description: >
+          Path to the env file in the calling repo.
+          e.g. '.env.staging' or '.env.prod'
+        required: true
+        type: string
+
+      cluster:
+        description: >
+          Target cluster name — determines the SSM path prefix.
+          e.g. 'platform-staging-eks' or 'platform-production-eks'
+        required: true
+        type: string
+
+      repo_name:
+        description: >
+          Exact GitHub repository name of the calling app repo.
+          Becomes the second segment of the SSM path: /platform/{cluster}/{repo_name}/...
+        required: true
+        type: string
+
+      aws_region:
+        description: 'AWS region for SSM calls.'
+        required: false
+        type: string
+        default: 'us-east-2'
+
+      dry_run:
+        description: >
+          When true, prints all parameters that would be written without calling SSM.
+          Useful for validating parsed output before the first real sync.
+        required: false
+        type: boolean
+        default: false
+
+    secrets:
+      aws_role_arn:
+        description: >
+          IAM role ARN assumed via OIDC. Must have ssm:PutParameter on
+          /platform/{cluster}/{repo_name}/*/env/* paths (String params only).
+        required: true
+
+jobs:
+
+  sync:
+    name: "Sync env → SSM (${{ inputs.cluster }})"
+    runs-on: ubuntu-latest
+
+    permissions:
+      id-token: write  # Required for OIDC token exchange
+      contents: read   # Required for actions/checkout
+
+    steps:
+
+      # ── 1. Checkout the calling repo (where .env.* lives) ────────────────
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ── 2. Authenticate to AWS via OIDC ──────────────────────────────────
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+
+      # ── 3. Validate env file exists ───────────────────────────────────────
+      - name: Validate env file exists
+        run: |
+          if [ ! -f "${{ inputs.env_file }}" ]; then
+            echo "::error::Env file not found: ${{ inputs.env_file }}"
+            exit 1
+          fi
+          echo "Env file : ${{ inputs.env_file }}"
+          echo "Cluster  : ${{ inputs.cluster }}"
+          echo "Repo     : ${{ inputs.repo_name }}"
+          echo "Dry run  : ${{ inputs.dry_run }}"
+
+      # ── 4. Reject secrets sections ────────────────────────────────────────
+      # Secrets must be managed directly in SSM — they must never appear in
+      # .env files. Fail fast here before any SSM writes happen.
+      - name: Validate env file — no secrets section
+        run: |
+          python3 << 'EOF'
+          import yaml, sys
+
+          with open("${{ inputs.env_file }}") as f:
+              data = yaml.safe_load(f)
+
+          if not data:
+              print("Env file is empty — nothing to validate.")
+              sys.exit(0)
+
+          found_secrets = []
+          for component, sections in data.items():
+              if isinstance(sections, dict) and "secrets" in sections:
+                  found_secrets.append(component)
+
+          if found_secrets:
+              print("::error::Env file contains 'secrets:' sections.")
+              print("::error::Secrets must be put directly into SSM as SecureString params by the team.")
+              print(f"::error::Affected components: {', '.join(found_secrets)}")
+              print("::error::See ENV_SECRETS_GUIDE.md — remove the secrets section and manage those")
+              print("::error::values via: aws ssm put-parameter --type SecureString")
+              sys.exit(1)
+
+          print("Validation passed — no secrets sections found.")
+          EOF
+
+
+      # ── 4b. Validate env file structure ──────────────────────────────────
+      # Checks:
+      #   - Single-component: the one top-level key must equal repo_name.
+      #     If it doesn't, the sync would silently write to the wrong SSM path.
+      #   - Multi-component: every top-level key must have a matching subfolder
+      #     with a Dockerfile. Catches component name typos before any SSM writes.
+      #   - Each component block must be a mapping with an 'env' key whose value
+      #     is also a mapping (key: value pairs).
+      - name: Validate env file structure
+        env:
+          REPO_NAME: ${{ inputs.repo_name }}
+        run: |
+          python3 << 'EOF'
+          import os, sys, yaml
+
+          repo_name = os.environ["REPO_NAME"]
+
+          with open("${{ inputs.env_file }}") as f:
+              data = yaml.safe_load(f)
+
+          if not data:
+              print("Env file is empty — skipping structure validation.")
+              sys.exit(0)
+
+          errors = []
+
+          # ── Single-component check ────────────────────────────────────────
+          # If there is exactly one top-level key and it doesn't match repo_name,
+          # the sync would write to /platform/{cluster}/{repo}/{wrong-key}/env/...
+          # instead of /platform/{cluster}/{repo}/env/... — silent wrong-path write.
+          if len(data) == 1:
+              key = list(data.keys())[0]
+              if key != repo_name:
+                  errors.append(
+                      f"Single-component env file has wrong top-level key.\n"
+                      f"  Found:    '{key}'\n"
+                      f"  Expected: '{repo_name}' (must match the repo name exactly)\n"
+                      f"  Fix: rename the top-level key to '{repo_name}'"
+                  )
+
+          # ── Multi-component check ─────────────────────────────────────────
+          # Every key that isn't the repo name must have a subfolder with a Dockerfile.
+          if len(data) > 1 or (len(data) == 1 and list(data.keys())[0] == repo_name):
+              pass  # single-component already handled above
+          for component in data:
+              if component == repo_name:
+                  continue  # single-component key — already validated above
+              if not os.path.isfile(f"{component}/Dockerfile"):
+                  errors.append(
+                      f"Component '{component}' in env file has no matching subfolder with a Dockerfile.\n"
+                      f"  Expected: ./{component}/Dockerfile\n"
+                      f"  Fix: check for a typo in the component name, or create the subfolder"
+                  )
+
+          # ── Per-component structure check ─────────────────────────────────
+          for component, sections in data.items():
+              if not isinstance(sections, dict):
+                  errors.append(
+                      f"'{component}': expected a mapping (dict), got {type(sections).__name__}.\n"
+                      f"  Fix: the value under '{component}' must be a dict with an 'env' key."
+                  )
+                  continue
+              if "env" not in sections:
+                  # No env block is allowed (component may have no env vars) — just warn
+                  print(f"  NOTE: '{component}' has no 'env' block — no vars will be synced for it.")
+                  continue
+              env_block = sections["env"]
+              if not isinstance(env_block, dict):
+                  errors.append(
+                      f"'{component}.env': expected a mapping (key: value pairs), got {type(env_block).__name__}.\n"
+                      f"  Fix: use 'key: value' format, not a list or scalar.\n"
+                      f"  Example:\n"
+                      f"    {component}:\n"
+                      f"      env:\n"
+                      f"        PORT: 3000\n"
+                      f"        DB_HOST: my-db.example.com"
+                  )
+
+          if errors:
+              print("::error::Env file structure validation failed:")
+              for err in errors:
+                  for line in err.splitlines():
+                      print(f"::error::{line}")
+              sys.exit(1)
+
+          print("Structure validation passed.")
+          EOF
+
+      # ── 5. Parse env file and sync to SSM ────────────────────────────────
+      #
+      # Env file format:
+      #
+      #   component-name:        ← top-level key (repo name for single, component for multi)
+      #     env:
+      #       key: value         ← written to SSM as String under /env/{key}
+      #       another: value
+      #
+      # Auto-detection:
+      #   Single-component: top-level key matches repo_name → /platform/{cluster}/{repo}/env/{KEY}
+      #   Multi-component:  top-level key is a component    → /platform/{cluster}/{repo}/{cmp}/env/{KEY}
+      #
+      - name: Sync env vars to SSM
+        env:
+          CLUSTER:    ${{ inputs.cluster }}
+          REPO_NAME:  ${{ inputs.repo_name }}
+          AWS_REGION: ${{ inputs.aws_region }}
+          DRY_RUN:    ${{ inputs.dry_run }}
+        run: |
+          python3 << 'PYEOF'
+          import os
+          import sys
+          import yaml
+          import subprocess
+
+          cluster    = os.environ["CLUSTER"]
+          repo_name  = os.environ["REPO_NAME"]
+          aws_region = os.environ["AWS_REGION"]
+          dry_run    = os.environ["DRY_RUN"].lower() == "true"
+
+          mode = "[DRY-RUN] " if dry_run else ""
+          print(f"{mode}Starting SSM sync — env vars only")
+          print(f"  cluster : {cluster}")
+          print(f"  repo    : {repo_name}")
+          print()
+
+          with open("${{ inputs.env_file }}") as f:
+              data = yaml.safe_load(f)
+
+          if not isinstance(data, dict) or not data:
+              print("Nothing to sync.")
+              sys.exit(0)
+
+          synced  = 0
+          skipped = 0
+          errors  = []
+
+          for top_key, sections in data.items():
+              # Derive SSM path prefix — auto-detect single vs multi-component
+              if top_key == repo_name:
+                  path_prefix = f"/platform/{cluster}/{repo_name}/env"
+                  print(f"── service (single-component): {top_key}")
+              else:
+                  path_prefix = f"/platform/{cluster}/{repo_name}/{top_key}/env"
+                  print(f"── component (multi-component): {top_key}")
+
+              if not isinstance(sections, dict):
+                  print(f"  WARNING: skipping '{top_key}' — expected mapping, got {type(sections).__name__}")
+                  skipped += 1
+                  continue
+
+              env_vars = sections.get("env")
+              if not env_vars or not isinstance(env_vars, dict):
+                  print(f"  (no env vars defined, skipping)")
+                  skipped += 1
+                  continue
+
+              for key, value in env_vars.items():
+                  key   = str(key).strip()
+                  value = str(value).strip().strip('"').strip("'") if value is not None else ""
+                  if not key or not value:
+                      print(f"  SKIP blank key or value: {key!r}={value!r}")
+                      skipped += 1
+                      continue
+
+                  ssm_path = f"{path_prefix}/{key}"
+
+                  if dry_run:
+                      print(f"  [DRY-RUN] String  {ssm_path} = {value!r}")
+                      synced += 1
+                      continue
+
+                  result = subprocess.run(
+                      [
+                          "aws", "ssm", "put-parameter",
+                          "--name",       ssm_path,
+                          "--value",      value,
+                          "--type",       "String",
+                          "--region",     aws_region,
+                          "--overwrite",
+                          "--no-cli-pager",
+                      ],
+                      capture_output=True,
+                      text=True,
+                  )
+
+                  if result.returncode == 0:
+                      print(f"  OK  String  {ssm_path}")
+                      synced += 1
+                  else:
+                      msg = result.stderr.strip() or result.stdout.strip()
+                      print(f"  ERR String  {ssm_path}: {msg}")
+                      errors.append({"path": ssm_path, "error": msg})
+
+              print()
+
+          print(f"{mode}Done — {synced} synced, {skipped} skipped, {len(errors)} errors")
+          print()
+          print("Note: /secrets/ paths are NOT managed by this workflow.")
+          print("      Secrets must be put directly into SSM as SecureString by the team.")
+
+          if errors:
+              print("\nFailed parameters:")
+              for e in errors:
+                  print(f"  {e['path']}: {e['error']}")
+              sys.exit(1)
+
+          PYEOF
+
+      # ── 6. Step summary ───────────────────────────────────────────────────
+      - name: Summary
+        if: always()
+        run: |
+          echo "### SSM Env Sync — ${{ inputs.cluster }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Field | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|---|---|" >> $GITHUB_STEP_SUMMARY
+          echo "| Env file | \`${{ inputs.env_file }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Cluster  | \`${{ inputs.cluster }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Repo     | \`${{ inputs.repo_name }}\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Dry run  | ${{ inputs.dry_run }} |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "> **Secrets are not managed here.** Put them directly into SSM as \`SecureString\` params." >> $GITHUB_STEP_SUMMARY

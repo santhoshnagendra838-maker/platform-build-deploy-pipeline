@@ -1,0 +1,370 @@
+# =============================================================================
+# REUSABLE WORKFLOW: GitOps Batch Update Image Tags
+# =============================================================================
+# Location: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/gitops-update-batch.yml
+#
+# Handles ALL changed services in a single job, producing one atomic commit
+# instead of N parallel commits racing each other.
+#
+# Called after build-and-push completes. Receives the full detect-components
+# matrix, loops through every service, patches each values file with yq,
+# then makes a single commit + push to the gitops repo.
+#
+# Path convention (enforced — not caller-controlled):
+#   clusters/{cluster}/apps/{app_name}/values_{service}.yaml
+#
+#   {app_name} is automatically derived from the calling repo name.
+#
+# Example usage in your app pipeline:
+#
+#   gitops-update:
+#     needs: [detect-components, build-and-push]
+#     if: needs.detect-components.outputs.has_components == 'true'
+#     uses: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/gitops-update-batch.yml@main
+#     with:
+#       services_json: ${{ needs.detect-components.outputs.matrix }}
+#       short_sha:     ${{ needs.detect-components.outputs.short_sha }}
+#       cluster:       platform-staging-eks
+#     secrets:
+#       gitops_token: secrets.GITOPS_TOKEN
+# =============================================================================
+
+name: GitOps Batch Update Image Tags (Reusable)
+
+concurrency:
+  group: gitops-update-${{ github.repository }}-${{ github.ref_name }}-${{ inputs.cluster }}
+  cancel-in-progress: true
+
+on:
+  workflow_call:
+    inputs:
+
+      # -----------------------------------------------------------------------
+      # REQUIRED inputs
+      # -----------------------------------------------------------------------
+
+      services_json:
+        description: >
+          The matrix JSON string from detect-components output.
+          e.g. {"include":[{"service":"auth-token-service","folder":"auth-token-service"},{"service":"region-b-sync-worker","folder":"region-b-sync-worker"}]}
+          All services in this list will have their values files patched in a
+          single commit.
+        required: true
+        type: string
+
+      short_sha:
+        description: >
+          First 7 characters of the commit SHA from detect-components output.
+          Used as the {short_sha} placeholder when constructing image tags.
+        required: true
+        type: string
+
+      cluster:
+        description: >
+          Target cluster directory under clusters/.
+          Allowed values: platform-staging-eks | eu-platform-staging-eks
+          Production clusters are explicitly blocked.
+        required: true
+        type: string
+
+      # -----------------------------------------------------------------------
+      # OPTIONAL inputs
+      # -----------------------------------------------------------------------
+
+      app_folder:
+        description: >
+          Folder name under clusters/{cluster}/apps/ in gitops-manifests.
+          Defaults to the calling repo name when not set.
+          Override this when the gitops folder name must differ from the repo name
+          — e.g. when the ArgoCD ApplicationSet derives the namespace from the
+          folder name and you need a namespace that doesn't match the repo name.
+          Example: repo = waste-management-api, app_folder = waste-management
+        required: false
+        type: string
+        default: ''
+
+      gitops_repo:
+        description: Full GitHub repository slug for the gitops repo.
+        required: false
+        type: string
+        default: 'santhoshnagendra838-maker/gitops-manifests'
+
+      gitops_branch:
+        description: Branch in the gitops repo to check out and commit to.
+        required: false
+        type: string
+        default: 'main'
+
+      image_tag_key:
+        description: >
+          Dot-notation YAML key path to the image tag field.
+          Defaults to "image.tag".
+        required: false
+        type: string
+        default: 'image.tag'
+
+      image_tag_pattern:
+        description: >
+          Image tag template used when patching values files.
+          Supported placeholders: {service}, {short_sha}
+          Default: {service}-staging-{short_sha}
+        required: false
+        type: string
+        default: '{service}-staging-{short_sha}'
+
+      component_name_map:
+        description: >
+          Optional JSON object mapping detect-components service names to the
+          component names used in gitops-manifests values files, for cases where they
+          differ. Keys are the names detect-components outputs; values are the
+          names expected by gitops-manifests.
+          e.g. '{"call-activity-report":"dial-list-loader"}'
+          Services not listed here are used as-is.
+        required: false
+        type: string
+        default: '{}'
+
+      values_file_pattern:
+        description: >
+          Pattern for the values filename, with {service} as the placeholder.
+          Default matches the convention used across all Platform app pipelines.
+        required: false
+        type: string
+        default: 'values_{service}.yaml'
+
+      runner:
+        description: GitHub Actions runner label.
+        required: false
+        type: string
+        default: 'ubuntu-latest'
+
+    secrets:
+      gitops_app_id:
+        description: >
+          GitHub App ID for gitops-ci app.
+          Pass through as:
+            secrets:
+              gitops_app_id: secrets.PSI_GITOPS_CI_APP_ID
+        required: true
+      gitops_app_private_key:
+        description: >
+          GitHub App private key for gitops-ci app.
+          Pass through as:
+            secrets:
+              gitops_app_private_key: secrets.PSI_GITOPS_CI_APP_PRIVATE_KEY
+        required: true
+
+# =============================================================================
+# JOBS
+# =============================================================================
+jobs:
+  batch-update:
+    name: "GitOps batch [${{ inputs.cluster }}]"
+    runs-on: ${{ inputs.runner }}
+
+    steps:
+
+      # -----------------------------------------------------------------------
+      # 1. Validate cluster — only staging clusters are permitted.
+      # -----------------------------------------------------------------------
+      - name: Validate cluster
+        run: |
+          CLUSTER="${{ inputs.cluster }}"
+          ALLOWED="platform-staging-eks eu-platform-staging-eks"
+
+          if ! echo "$ALLOWED" | grep -qw "$CLUSTER"; then
+            echo "::error::Cluster '$CLUSTER' is not allowed."
+            echo "::error::This workflow only permits commits to: $ALLOWED"
+            echo "::error::Production clusters must be promoted separately."
+            exit 1
+          fi
+          echo "Cluster validated: $CLUSTER"
+
+      # -----------------------------------------------------------------------
+      # 2. Generate GitHub App token.
+      # -----------------------------------------------------------------------
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.gitops_app_id }}
+          private-key: ${{ secrets.gitops_app_private_key }}
+          owner: santhoshnagendra838-maker
+          repositories: gitops-manifests
+
+      # -----------------------------------------------------------------------
+      # 3. Derive app_name and app_folder from the calling repository name.
+      #    app_name  — always the repo name; used in commit messages.
+      #    app_folder — the gitops-manifests folder under clusters/{cluster}/apps/.
+      #                 Defaults to app_name unless app_folder input is set.
+      #                 Override when the ArgoCD namespace (derived from the
+      #                 folder name) must differ from the repo name.
+      # -----------------------------------------------------------------------
+      - name: Derive app name from calling repo
+        id: app
+        run: |
+          APP_NAME="${GITHUB_REPOSITORY##*/}"
+          APP_FOLDER="${{ inputs.app_folder != '' && inputs.app_folder || '' }}"
+          if [ -z "$APP_FOLDER" ]; then
+            APP_FOLDER="$APP_NAME"
+          fi
+          echo "app_name=$APP_NAME"     >> "$GITHUB_OUTPUT"
+          echo "app_folder=$APP_FOLDER" >> "$GITHUB_OUTPUT"
+          echo "Calling repo:     $GITHUB_REPOSITORY"
+          echo "Derived app_name: $APP_NAME"
+          echo "GitOps folder:    $APP_FOLDER"
+
+      # -----------------------------------------------------------------------
+      # 4. Check out the gitops repo.
+      # -----------------------------------------------------------------------
+      - name: Checkout GitOps Repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.gitops_repo }}
+          token:      ${{ steps.app-token.outputs.token }}
+          ref:        ${{ inputs.gitops_branch }}
+
+      # -----------------------------------------------------------------------
+      # 5. Install yq.
+      # -----------------------------------------------------------------------
+      - name: Install yq
+        run: |
+          YQ_VERSION="v4.44.1"
+          wget -qO /usr/local/bin/yq \
+            "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64"
+          chmod +x /usr/local/bin/yq
+          yq --version
+
+      # -----------------------------------------------------------------------
+      # 6. Loop through every service and patch its values file.
+      #    All edits happen locally before any commit is made.
+      # -----------------------------------------------------------------------
+      - name: Patch all values files
+        id: patch
+        run: |
+          APP_NAME="${{ steps.app.outputs.app_name }}"
+          APP_FOLDER="${{ steps.app.outputs.app_folder }}"
+          CLUSTER="${{ inputs.cluster }}"
+          SHORT_SHA="${{ inputs.short_sha }}"
+          KEY="${{ inputs.image_tag_key }}"
+          PATTERN="${{ inputs.values_file_pattern }}"
+          TAG_PATTERN="${{ inputs.image_tag_pattern }}"
+
+          PATCHED=0
+          ERRORS=0
+          STALE_SKIPPED=0
+          MISSING_SKIPPED=0
+
+          # Parse the service names out of the matrix JSON
+          SERVICES=$(echo '${{ inputs.services_json }}' | jq -r '.include[].service')
+
+          for SERVICE in $SERVICES; do
+            # Apply component name mapping if defined for this service.
+            # GITOPS_SERVICE is what gitops-manifests knows the component as;
+            # SERVICE (from detect-components) is what the image tag uses.
+            GITOPS_SERVICE=$(echo '${{ inputs.component_name_map }}' | \
+              jq -r --arg svc "$SERVICE" '.[$svc] // $svc')
+            if [ "$GITOPS_SERVICE" != "$SERVICE" ]; then
+              echo "  Name mapped: $SERVICE → $GITOPS_SERVICE (gitops)"
+            fi
+            VALUES_FILE="${PATTERN//\{service\}/$GITOPS_SERVICE}"
+            IMAGE_TAG="${TAG_PATTERN//\{service\}/$SERVICE}"
+            IMAGE_TAG="${IMAGE_TAG//\{short_sha\}/$SHORT_SHA}"
+            TARGET="clusters/${CLUSTER}/apps/${APP_FOLDER}/${VALUES_FILE}"
+
+            echo "──────────────────────────────────────────"
+            echo "Service:     $SERVICE"
+            echo "Values file: $TARGET"
+            echo "New tag:     $IMAGE_TAG"
+
+            if [ ! -f "$TARGET" ]; then
+              echo "::warning::No values file for '${SERVICE}' — skipping (not yet onboarded in gitops)."
+              echo "  Expected: $TARGET"
+              MISSING_SKIPPED=$((MISSING_SKIPPED + 1))
+              continue
+            fi
+
+            # Guard against stale runs: do not overwrite if target already points
+            # to a newer commit in the calling repository.
+            EXISTING_COMMIT=$(yq e '.git_commit // ""' "$TARGET")
+            if echo "$EXISTING_COMMIT" | grep -Eq '^[0-9a-f]{40}$' && [ "$EXISTING_COMMIT" != "$GITHUB_SHA" ]; then
+              COMPARE_URL="https://api.github.com/repos/${GITHUB_REPOSITORY}/compare/${GITHUB_SHA}...${EXISTING_COMMIT}"
+              COMPARE_JSON=$(curl -sS \
+                -H "Authorization: Bearer ${{ github.token }}" \
+                -H "Accept: application/vnd.github+json" \
+                "$COMPARE_URL")
+              COMPARE_STATUS=$(echo "$COMPARE_JSON" | jq -r '.status // empty')
+
+              if [ "$COMPARE_STATUS" = "ahead" ]; then
+                echo "::warning::Skipping stale update for ${SERVICE}. Existing git_commit ${EXISTING_COMMIT} is newer than current ${GITHUB_SHA}."
+                STALE_SKIPPED=$((STALE_SKIPPED + 1))
+                continue
+              fi
+            fi
+
+            yq e ".${KEY} = \"${IMAGE_TAG}\""          -i "$TARGET"
+            yq e ".git_commit = \"${GITHUB_SHA}\""      -i "$TARGET"
+            yq e ".buildNumber = \"${GITHUB_RUN_NUMBER}\"" -i "$TARGET"
+            echo "Patched .${KEY} = \"${IMAGE_TAG}\""
+            echo "Patched .git_commit = \"${GITHUB_SHA}\""
+            echo "Patched .buildNumber = \"${GITHUB_RUN_NUMBER}\""
+            PATCHED=$((PATCHED + 1))
+          done
+
+          echo ""
+          echo "Patched: $PATCHED service(s)  Stale skipped: $STALE_SKIPPED  Missing skipped: $MISSING_SKIPPED  Errors: $ERRORS"
+          echo "patched=$PATCHED"                 >> "$GITHUB_OUTPUT"
+          echo "stale_skipped=$STALE_SKIPPED"     >> "$GITHUB_OUTPUT"
+          echo "missing_skipped=$MISSING_SKIPPED" >> "$GITHUB_OUTPUT"
+          echo "errors=$ERRORS"                   >> "$GITHUB_OUTPUT"
+
+          if [ "$ERRORS" -gt 0 ]; then
+            echo "::error::$ERRORS service(s) failed to patch. See above for details."
+            exit 1
+          fi
+
+      # -----------------------------------------------------------------------
+      # 7. Single commit for all patched files.
+      # -----------------------------------------------------------------------
+      - name: Commit and push
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          APP_NAME="${{ steps.app.outputs.app_name }}"
+          APP_FOLDER="${{ steps.app.outputs.app_folder }}"
+          git add "clusters/${{ inputs.cluster }}/apps/${APP_FOLDER}/"
+
+          # Skip if nothing changed (all tags already current)
+          if git diff --cached --quiet; then
+            echo "All image tags already up to date — nothing to commit."
+            exit 0
+          fi
+
+          PATCHED="${{ steps.patch.outputs.patched }}"
+          MSG="chore(gitops): [${{ inputs.cluster }}] ${APP_NAME} — ${PATCHED} service(s) → ${{ inputs.short_sha }}"
+          git commit -m "$MSG"
+
+          echo "Commit message: $MSG"
+          echo ""
+          git show --stat HEAD
+
+          # Retry with jitter — much less contention than matrix but kept for safety
+          MAX_ATTEMPTS=5
+          for attempt in $(seq 1 $MAX_ATTEMPTS); do
+            echo "Push attempt ${attempt}/${MAX_ATTEMPTS}..."
+            if git push; then
+              echo "Push succeeded."
+              break
+            fi
+
+            if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
+              SLEEP=$(( RANDOM % 9 + 2 ))
+              echo "Push failed — waiting ${SLEEP}s then pulling with rebase..."
+              sleep "$SLEEP"
+              git pull --rebase
+            else
+              echo "::error::Push failed after ${MAX_ATTEMPTS} attempts."
+              exit 1
+            fi
+          done

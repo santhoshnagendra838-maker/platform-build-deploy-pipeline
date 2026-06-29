@@ -1,0 +1,139 @@
+# =============================================================================
+# ORCHESTRATION WORKFLOW: Production Release Pipeline
+# =============================================================================
+# Location: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/pipeline-production.yml
+#
+# Top-level pipeline for promoting a staging image to production.
+# All pipeline logic lives here — app repos only pass inputs and secrets.
+#
+# What this does:
+#   1. Syncs .env.prod → SSM for the target production cluster
+#   2. Calls release-to-production-retag-pr which:
+#      a. Creates a dated release tag (e.g. v20260616) on the app repo
+#      b. Retags the latest staging ECR image to a release tag
+#         e.g. <service>-staging-<sha> → <service>-v20260616-sha-<sha>
+#      c. Opens a PR in gitops-manifests with the new image tags
+#      d. ArgoCD syncs automatically once the PR is merged
+#
+# No Docker build — the image was already built during the staging pipeline.
+# Production uses a PR-gated flow (not direct push) for safety.
+#
+# Job flow:
+#   sync-ssm-prod ──▶ release-retag-and-pr
+#
+# Usage in app repo (.github/workflows/release-production.yml):
+#   jobs:
+#     pipeline:
+#       uses: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/pipeline-production.yml@main
+#       with:
+#         ecr_repo_name: my-app
+#         cluster:       platform-production-eks
+#       secrets:
+#         aws_role_arn:           ${{ secrets.AWS_ROLE_ARN }}
+#         gitops_app_id:          ${{ secrets.PSI_GITOPS_CI_APP_ID }}
+#         gitops_app_private_key: ${{ secrets.PSI_GITOPS_CI_APP_PRIVATE_KEY }}
+# =============================================================================
+
+name: Pipeline — Production Release (Orchestration)
+
+on:
+  workflow_call:
+    inputs:
+
+      ecr_repo_name:
+        description: 'ECR repository name (e.g. your-service-name)'
+        required: true
+        type: string
+
+      repo_name:
+        description: 'App repo name — used for SSM path'
+        required: true
+        type: string
+
+      cluster:
+        description: >
+          Target production cluster.
+          Allowed: platform-production-eks | platform-prod-use1-eks-01 | eu-platform-production-eks
+        required: false
+        type: string
+        default: 'platform-production-eks'
+
+      env_file:
+        description: 'Env file to sync to SSM for production'
+        required: false
+        type: string
+        default: '.env.prod'
+
+      aws_region:
+        required: false
+        type: string
+        default: 'us-east-2'
+
+      aws_role_arn:
+        description: 'IAM role ARN for OIDC authentication (ECR retag)'
+        required: false
+        type: string
+        default: 'arn:aws:iam::<AWS_ACCOUNT_ID>:role/platform-github-ci-role'
+
+      gitops_repo:
+        description: 'GitOps repository slug'
+        required: false
+        type: string
+        default: 'santhoshnagendra838-maker/gitops-manifests'
+
+      pr_branch_prefix:
+        description: 'Prefix for auto-created PR branches in gitops-manifests'
+        required: false
+        type: string
+        default: 'chore/gitops-prod'
+
+    secrets:
+      aws_role_arn:
+        description: 'IAM role ARN for OIDC authentication (SSM sync)'
+        required: true
+      gitops_app_id:
+        description: 'GitHub App ID for gitops-ci'
+        required: true
+      gitops_app_private_key:
+        description: 'GitHub App private key for gitops-ci'
+        required: true
+
+jobs:
+
+  # ── Step 1: Sync .env.prod → SSM ────────────────────────────────────────────
+  # Ensures prod SSM parameters are current before ArgoCD renders Helmfile.
+  # Runs first so params are in place before the gitops PR is merged and synced.
+  sync-ssm-prod:
+    name: Sync SSM — ${{ inputs.cluster }}
+    uses: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/sync-ssm-params.yml@main
+    with:
+      env_file:   ${{ inputs.env_file }}
+      cluster:    ${{ inputs.cluster }}
+      repo_name:  ${{ inputs.repo_name }}
+      aws_region: ${{ inputs.aws_region }}
+      dry_run:    false
+    secrets:
+      aws_role_arn: ${{ secrets.aws_role_arn }}
+
+  # ── Step 2: Retag staging image and open gitops-manifests PR ──────────────────────
+  # Finds the latest <service>-staging-<sha> image in ECR,
+  # retags it to <service>-<release_tag>-sha-<sha>,
+  # patches values_{service}.yaml in gitops-manifests,
+  # and opens a PR for review.
+  # ArgoCD syncs automatically once the PR is merged to main.
+  release-retag-and-pr:
+    name: Retag & Open GitOps PR — ${{ inputs.cluster }}
+    needs: sync-ssm-prod
+    if: needs.sync-ssm-prod.result == 'success'
+    uses: santhoshnagendra838-maker/platform-build-deploy-pipeline/.github/workflows/release-to-production-retag-pr.yml@main
+    with:
+      ecr_repo_name:    ${{ inputs.ecr_repo_name }}
+      aws_role_arn:     ${{ inputs.aws_role_arn }}
+      aws_region:       ${{ inputs.aws_region }}
+      gitops_repo:      ${{ inputs.gitops_repo }}
+      gitops_branch:    main
+      cluster:          ${{ inputs.cluster }}
+      pr_branch_prefix: ${{ inputs.pr_branch_prefix }}
+    secrets:
+      gitops_app_id:          ${{ secrets.gitops_app_id }}
+      gitops_app_private_key: ${{ secrets.gitops_app_private_key }}
